@@ -396,8 +396,8 @@ properties:
           retries.
         properties:
           dispatched:
-            description: dispatched is the last target observed after a non-stale
-              delivery.
+            description: dispatched is the last target whose dispatch write the transport
+              accepted.
             properties:
               channelGroup:
                 description: channelGroup identifies release membership, not the advancing
@@ -534,8 +534,8 @@ properties:
             type: string
           dispatched:
             description: |-
-              dispatched is the last release confirmed by non-stale observation.
-              An unavailable or unverified template may still be needed by running work.
+              dispatched is the last release whose dispatch the platform accepted for
+              delivery. An unavailable or unverified template may still be needed by running work.
             properties:
               channelGroup:
                 description: channelGroup is the release's channel group.

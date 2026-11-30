@@ -37,8 +37,8 @@ type IAMRequirementsStatus struct {
 	// +required
 	// +kubebuilder:validation:MaxLength=128
 	ClusterUID string `json:"clusterUID"`
-	// dispatched is the last release confirmed by non-stale observation.
-	// An unavailable or unverified template may still be needed by running work.
+	// dispatched is the last release whose dispatch the platform accepted for
+	// delivery. An unavailable or unverified template may still be needed by running work.
 
 	// +optional
 	Dispatched *IAMReleaseRequirement `json:"dispatched,omitempty"`

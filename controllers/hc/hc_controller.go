@@ -44,6 +44,15 @@ type Reconciler struct {
 	pullSecretStoreName string
 	pullSecretGCPKey    string
 	spannerEtcd         bool
+	// iamEnforcement gates new dispatch on the shared IAM dispatch
+	// predicate. Receipts are maintained even while enforcement is off, so
+	// the staged rollout can validate the views before activation.
+	iamEnforcement bool
+	// iamCatalogReader is the uncached reader used to evaluate the shared IAM
+	// dispatch predicate. A Version availability change must never be
+	// evaluated from a stale informer cache at a dispatch boundary; it falls
+	// back to the cached client when not configured.
+	iamCatalogReader client.Reader
 }
 
 // Option customizes a Reconciler.
@@ -72,6 +81,29 @@ func New(transport transport.Client, log logger.Logger, c client.Client, custome
 		opt(r)
 	}
 	return r
+}
+
+// WithIAMDispatchEnforcement activates the IAM dispatch gate for new work.
+func (r *Reconciler) WithIAMDispatchEnforcement(enabled bool) *Reconciler {
+	r.iamEnforcement = enabled
+	return r
+}
+
+// WithCatalogReader sets the reader used to evaluate the IAM dispatch
+// predicate. Pass the manager's uncached API reader so a Version availability
+// change is always evaluated fresh at the dispatch boundary.
+func (r *Reconciler) WithCatalogReader(reader client.Reader) *Reconciler {
+	r.iamCatalogReader = reader
+	return r
+}
+
+// dispatchReader returns the reader for the shared IAM dispatch predicate,
+// preferring the uncached reader over the cached client.
+func (r *Reconciler) dispatchReader() client.Reader {
+	if r.iamCatalogReader != nil {
+		return r.iamCatalogReader
+	}
+	return r.client
 }
 
 // Reconcile runs the hc-controller loop for one cluster event.
@@ -118,6 +150,84 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 
 	placement := cluster.Status.PlacementResult
+	mwInput, ingress := r.manifestInput(&cluster)
+
+	manifests, err := manifest.Build(mwInput)
+	if err != nil {
+		return reconcile.Result{}, r.preparationFailure(ctx, &cluster, err)
+	}
+
+	if err := r.observeBackend(ctx, &cluster, placement.ManagementClusterName, groupKey); err != nil {
+		return reconcile.Result{}, err
+	}
+
+	mwStatus, iamGateRecorded, err := r.applyResources(ctx, &cluster, placement.ManagementClusterName, groupKey, manifests)
+	if err != nil {
+		return reconcile.Result{}, fmt.Errorf("%s: apply resources: %w", adapterName, err)
+	}
+
+	// If status is stale, skip condition updates and requeue quickly.
+	if mwStatus != nil && mwStatus.Stale {
+		log.Infof(ctx, "hc-controller: cluster %s status is stale, requeueing after %s", req.Name, requeuePending)
+		return reconcile.Result{RequeueAfter: requeuePending}, nil
+	}
+
+	// The live HostedCluster has the final say on its etcd type.
+	corrected, err := r.correctEtcdBackend(ctx, &cluster, placement.ManagementClusterName, groupKey, mwStatus, log)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	if corrected {
+		return reconcile.Result{RequeueAfter: requeueCorrected}, nil
+	}
+
+	// Write status conditions — only update if something changed. The public
+	// IAM requirements projection refreshes in the same write; objects without
+	// receipts keep no view at all, which consumers must read as Incomplete.
+	statusChanged, err := r.applyStatusConditions(&cluster, mwStatus, ingress.enabled, ingress.includeCertificate, ingress.includeDefaultCert)
+	if err != nil {
+		return reconcile.Result{}, fmt.Errorf("%s: apply status feedback: %w", adapterName, err)
+	}
+	requirementsSynced := false
+	if cluster.Status.IAMDispatch != nil || cluster.Status.IAMRequirements != nil {
+		requirementsSynced = privatev1.SyncClusterIAMRequirements(&cluster)
+	}
+	if statusChanged || requirementsSynced || iamGateRecorded {
+		if err := r.client.Status().Update(ctx, &cluster); err != nil {
+			if apierrors.IsConflict(err) {
+				return reconcile.Result{}, nil
+			}
+			return reconcile.Result{}, fmt.Errorf("%s: update cluster status: %w", adapterName, err)
+		}
+	}
+
+	if !meta.IsStatusConditionTrue(cluster.Status.Conditions, "ResourcesApplied") {
+		log.Infof(ctx, "hc-controller: cluster %s resources not yet applied, requeueing after %s", req.Name, requeuePending)
+		return reconcile.Result{RequeueAfter: requeuePending}, nil
+	}
+
+	if !meta.IsStatusConditionTrue(cluster.Status.Conditions, "HostedClusterAvailable") {
+		log.Infof(ctx, "hc-controller: cluster %s not yet available, requeueing after %s", req.Name, requeuePending)
+		return reconcile.Result{RequeueAfter: requeuePending}, nil
+	}
+
+	log.Infof(ctx, "hc-controller: cluster %s reconciled, requeueing after %s", req.Name, requeueStable)
+	return reconcile.Result{RequeueAfter: requeueStable}, nil
+}
+
+// ingressState captures the staged ingress certificate decisions that feed
+// both manifest building and status conditions.
+type ingressState struct {
+	enabled            bool
+	includeCertificate bool
+	includeDefaultCert bool
+}
+
+// manifestInput assembles the manifest.Input for a Cluster from its platform
+// fields and resolved status. The ingress default certificate is staged:
+// request it once HyperShift has published the ACME delegation CNAME, then
+// reference it once cert-manager has produced the serving secret.
+func (r *Reconciler) manifestInput(cluster *privatev1.Cluster) (manifest.Input, ingressState) {
 	vr := cluster.Status.VersionResolution
 	safeName := cluster.Spec.SafeName
 	if safeName == "" {
@@ -152,16 +262,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 	}
 
-	// Build manifests. The ingress default certificate is staged: request it
-	// once HyperShift has published the ACME delegation CNAME, then reference it
-	// once cert-manager has produced the serving secret.
-	enableIngress := ingressEmail != ""
-	includeIngressCertificate := enableIngress && ingressCertificateRequested(&cluster)
-	includeDefaultIngressCert := includeIngressCertificate &&
-		(ingressCertificateReady(&cluster) || ingressDefaultCertificateApplied(&cluster))
+	ingress := ingressState{enabled: ingressEmail != ""}
+	ingress.includeCertificate = ingress.enabled && ingressCertificateRequested(cluster)
+	ingress.includeDefaultCert = ingress.includeCertificate &&
+		(ingressCertificateReady(cluster) || ingressDefaultCertificateApplied(cluster))
 
 	// TODO: CreatedBy is not yet in the orlop ClusterSpec.
-	mwInput := manifest.Input{
+	return manifest.Input{
 		ClusterID:                 string(cluster.UID),
 		ClusterName:               safeName,
 		Generation:                cluster.Generation,
@@ -183,72 +290,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		ImageRegistryEmail:        imageRegistryEmail,
 		NetworkEmail:              networkEmail,
 		IngressEmail:              ingressEmail,
-		IncludeIngressCertificate: includeIngressCertificate,
-		IncludeDefaultIngressCert: includeDefaultIngressCert,
+		IncludeIngressCertificate: ingress.includeCertificate,
+		IncludeDefaultIngressCert: ingress.includeDefaultCert,
 		ReleaseImage:              vr.ReleaseImage,
 		ReleaseChannel:            vr.CincinnatiChannel,
-		BaseDomain:                placement.BaseDomain,
+		BaseDomain:                cluster.Status.PlacementResult.BaseDomain,
 		PullSecretStoreName:       r.pullSecretStoreName,
 		PullSecretGCPKey:          r.pullSecretGCPKey,
 		ResourceLabels:            r.customerLabels,
-		SpannerEtcd:               usesSpannerEtcd(&cluster),
-	}
-
-	manifests, err := manifest.Build(mwInput)
-	if err != nil {
-		return reconcile.Result{}, r.preparationFailure(ctx, &cluster, err)
-	}
-
-	if err := r.observeBackend(ctx, &cluster, placement.ManagementClusterName, groupKey); err != nil {
-		return reconcile.Result{}, err
-	}
-
-	mwStatus, err := r.applyResources(ctx, &cluster, placement.ManagementClusterName, groupKey, manifests)
-	if err != nil {
-		return reconcile.Result{}, fmt.Errorf("%s: apply resources: %w", adapterName, err)
-	}
-
-	// If status is stale, skip condition updates and requeue quickly.
-	if mwStatus != nil && mwStatus.Stale {
-		log.Infof(ctx, "hc-controller: cluster %s status is stale, requeueing after %s", req.Name, requeuePending)
-		return reconcile.Result{RequeueAfter: requeuePending}, nil
-	}
-
-	// The live HostedCluster has the final say on its etcd type.
-	corrected, err := r.correctEtcdBackend(ctx, &cluster, placement.ManagementClusterName, groupKey, mwStatus, log)
-	if err != nil {
-		return reconcile.Result{}, err
-	}
-	if corrected {
-		return reconcile.Result{RequeueAfter: requeueCorrected}, nil
-	}
-
-	// Write status conditions — only update if something changed.
-	statusChanged, err := r.applyStatusConditions(&cluster, mwStatus, enableIngress, includeIngressCertificate, includeDefaultIngressCert)
-	if err != nil {
-		return reconcile.Result{}, fmt.Errorf("%s: apply status feedback: %w", adapterName, err)
-	}
-	if statusChanged {
-		if err := r.client.Status().Update(ctx, &cluster); err != nil {
-			if apierrors.IsConflict(err) {
-				return reconcile.Result{}, nil
-			}
-			return reconcile.Result{}, fmt.Errorf("%s: update cluster status: %w", adapterName, err)
-		}
-	}
-
-	if !meta.IsStatusConditionTrue(cluster.Status.Conditions, "ResourcesApplied") {
-		log.Infof(ctx, "hc-controller: cluster %s resources not yet applied, requeueing after %s", req.Name, requeuePending)
-		return reconcile.Result{RequeueAfter: requeuePending}, nil
-	}
-
-	if !meta.IsStatusConditionTrue(cluster.Status.Conditions, "HostedClusterAvailable") {
-		log.Infof(ctx, "hc-controller: cluster %s not yet available, requeueing after %s", req.Name, requeuePending)
-		return reconcile.Result{RequeueAfter: requeuePending}, nil
-	}
-
-	log.Infof(ctx, "hc-controller: cluster %s reconciled, requeueing after %s", req.Name, requeueStable)
-	return reconcile.Result{RequeueAfter: requeueStable}, nil
+		SpannerEtcd:               usesSpannerEtcd(cluster),
+	}, ingress
 }
 
 // prerequisitesReady records why a Cluster cannot yet be applied to its HostedCluster.
