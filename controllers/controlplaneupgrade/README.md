@@ -57,11 +57,21 @@ stay in controller logs; the public condition uses a fixed message.
 After dispatch starts, upgrade progress is Unknown until HostedCluster feedback
 names the approved target, rather than inferred from the previous release's
 conditions. An explicit `ClusterVersionReleaseAccepted=False` reports
-`ReleaseNotAccepted`; missing or
-Unknown acceptance feedback retains that failure. Matching affirmative acceptance
-clears the current error. Successful completion also requires affirmative health
-and `ClusterVersionProgressing=False`; missing or Unknown progress cannot unlock
-the attempt.
+`ReleaseNotAccepted`; missing or Unknown acceptance feedback retains that failure.
+Matching affirmative acceptance clears the current error. Progress and health are
+evaluated independently: missing or Unknown `ClusterVersionProgressing` keeps
+upgrade progress Unknown, and missing or Unknown `HostedClusterDegraded` keeps
+upgrade degradation Unknown. Ingress-only feedback supplies neither signal.
+Reported HostedCluster degradation is visible without treating it as a terminal
+release rejection or stopping observation.
+
+Gecko-approved and adopted rollouts share the same completion check: matching
+versions, affirmative availability and no degradation, and
+`ClusterVersionProgressing=False`. An adopted rollout whose target differs from
+spec keeps `ControlPlaneUpgradeAccepted=False/WaitingForCurrentUpgrade`, which
+retains the release lock until the controller records healthy completion. Matching
+version strings alone cannot release it, including after a restart. Observation
+does not approve or rewrite the different release requested in spec.
 
 An unsubmitted automatic upgrade retains its approved target during catalog
 rejection and retries version resolution every five minutes. The upgrade

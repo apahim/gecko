@@ -235,34 +235,28 @@ func (r *Reconciler) observeUpgrade(ctx context.Context, c *privatev1.Cluster) (
 		return r.writeStatus(ctx, c, result, requeueObserving,
 			newCondition(conditionProgressing, metav1.ConditionTrue, "UpgradeAccepted", "Waiting for the approved release to be dispatched"))
 	}
-	if hc.DesiredVersion != result.TargetVersion {
-		reason, message := "WaitingForHostedClusterFeedback", "Waiting for HostedCluster feedback for the approved release"
-		if submitted := meta.FindStatusCondition(c.Status.Conditions, privatev1.ControlPlaneUpgradeSubmitted); submitted != nil && submitted.Status == metav1.ConditionUnknown && submitted.Reason == "DispatchUnconfirmed" {
-			reason, message = "DispatchUnconfirmed", "Delivery of the approved release could not be confirmed; retrying the same target"
-		}
-		// Keep approval, any recorded failure, and the same admission. Old
-		// target feedback cannot reject, recover, or complete this upgrade.
-		return r.writeStatus(ctx, c, result, requeueObserving,
-			newCondition(conditionProgressing, metav1.ConditionUnknown, reason, message))
-	}
-	progressing, degraded, retry := upgradeProgress(result, hc.ObservedConditions)
-	healthy, _, _ := healthOK(c.Status.Conditions, hc.ObservedConditions, false)
-	if hc.Version == result.TargetVersion && result.FailureReason == "" && healthy && meta.IsStatusConditionFalse(hc.ObservedConditions, "ClusterVersionProgressing") {
-		result = recordCompletion(result, hc.Version)
-		completed := metav1.NewTime(r.now())
-		result.CompletedTime = &completed
-		return r.writeStatus(ctx, c, result, requeuePending,
-			newCondition(privatev1.ControlPlaneUpgradeAccepted, metav1.ConditionFalse, "UpgradeCompleted", "The control plane reached the approved version and is healthy"),
-			newCondition(conditionAvailable, metav1.ConditionFalse, "UpgradeCompleted", "The control plane reached the approved version"),
-			newCondition(conditionProgressing, metav1.ConditionFalse, "UpgradeCompleted", "The control plane reached the approved version and is healthy"),
-			newCondition(conditionDegraded, metav1.ConditionFalse, "AsExpected", ""))
+	progressing, degraded, retry := upgradeProgress(c, result)
+	if upgradeReadyToComplete(c, result) {
+		return r.finishUpgrade(ctx, c, result)
 	}
 	return r.writeStatus(ctx, c, result, retry, progressing, degraded)
 }
 
 // upgradeProgress projects matching HyperShift feedback. A missing rejection is
 // not proof of recovery: retain the last failure until acceptance is affirmative.
-func upgradeProgress(result *privatev1.ControlPlaneUpgradeResult, observed []metav1.Condition) (progressing, degraded metav1.Condition, retry time.Duration) {
+func upgradeProgress(c *privatev1.Cluster, result *privatev1.ControlPlaneUpgradeResult) (progressing, degraded metav1.Condition, retry time.Duration) {
+	progressing = newCondition(conditionProgressing, metav1.ConditionUnknown, "WaitingForHostedClusterFeedback", "Waiting for upgrade progress feedback")
+	degraded = newCondition(conditionDegraded, metav1.ConditionUnknown, "WaitingForHostedClusterFeedback", "Waiting for upgrade health feedback")
+	if c.Status.HostedClusterResult.DesiredVersion != result.TargetVersion {
+		if result.FailureReason != "" {
+			degraded = newCondition(conditionDegraded, metav1.ConditionTrue, result.FailureReason, result.FailureMessage)
+		}
+		if submitted := meta.FindStatusCondition(c.Status.Conditions, privatev1.ControlPlaneUpgradeSubmitted); submitted != nil && submitted.Status == metav1.ConditionUnknown && submitted.Reason == "DispatchUnconfirmed" {
+			progressing = newCondition(conditionProgressing, metav1.ConditionUnknown, "DispatchUnconfirmed", "Delivery of the approved release could not be confirmed; retrying the same target")
+		}
+		return progressing, degraded, requeueObserving
+	}
+	observed := c.Status.HostedClusterResult.ObservedConditions
 	if reason, message, failed := upgradeFailureReason(observed); failed {
 		result.FailureReason, result.FailureMessage = reason, message
 		return newCondition(conditionProgressing, metav1.ConditionFalse, reason, message),
@@ -272,13 +266,40 @@ func upgradeProgress(result *privatev1.ControlPlaneUpgradeResult, observed []met
 		return newCondition(conditionProgressing, metav1.ConditionUnknown, "WaitingForHostedClusterFeedback", "Waiting for confirmation that the approved release is accepted"),
 			newCondition(conditionDegraded, metav1.ConditionTrue, result.FailureReason, result.FailureMessage), requeueObserving
 	}
-	if len(observed) == 0 {
-		return newCondition(conditionProgressing, metav1.ConditionUnknown, "WaitingForHostedClusterFeedback", "Waiting for upgrade progress feedback"),
-			newCondition(conditionDegraded, metav1.ConditionUnknown, "WaitingForHostedClusterFeedback", "Waiting for upgrade health feedback"), requeueObserving
-	}
 	result.FailureReason, result.FailureMessage = "", ""
-	return newCondition(conditionProgressing, metav1.ConditionTrue, "HostedClusterProgressing", "Waiting for the approved version and a healthy control plane"),
-		newCondition(conditionDegraded, metav1.ConditionFalse, "AsExpected", ""), requeueObserving
+	if meta.IsStatusConditionTrue(observed, "ClusterVersionProgressing") {
+		progressing = newCondition(conditionProgressing, metav1.ConditionTrue, "HostedClusterProgressing", "Waiting for the target version and a healthy control plane")
+	} else if meta.IsStatusConditionFalse(observed, "ClusterVersionProgressing") {
+		progressing = newCondition(conditionProgressing, metav1.ConditionFalse, "HostedClusterNotProgressing", "The HostedCluster is not progressing; waiting for healthy completion of the target version")
+	}
+	// Health and progress are independent signals. Ingress or other unrelated
+	// feedback cannot supply a missing upgrade condition.
+	if meta.IsStatusConditionFalse(observed, "HostedClusterDegraded") {
+		degraded = newCondition(conditionDegraded, metav1.ConditionFalse, "AsExpected", "")
+	} else if meta.IsStatusConditionTrue(observed, "HostedClusterDegraded") {
+		degraded = newCondition(conditionDegraded, metav1.ConditionTrue, "HostedClusterDegraded", "The HostedCluster reports degradation during the upgrade")
+	}
+	return progressing, degraded, requeueObserving
+}
+
+// upgradeReadyToComplete is shared by approved and adopted rollouts. Version
+// equality cannot substitute for matching progress and affirmative health.
+func upgradeReadyToComplete(c *privatev1.Cluster, result *privatev1.ControlPlaneUpgradeResult) bool {
+	hc := c.Status.HostedClusterResult
+	healthy, _, _ := healthOK(c.Status.Conditions, hc.ObservedConditions, false)
+	return hc.Version == result.TargetVersion && hc.DesiredVersion == result.TargetVersion &&
+		result.FailureReason == "" && healthy && meta.IsStatusConditionFalse(hc.ObservedConditions, "ClusterVersionProgressing")
+}
+
+func (r *Reconciler) finishUpgrade(ctx context.Context, c *privatev1.Cluster, result *privatev1.ControlPlaneUpgradeResult) (reconcile.Result, error) {
+	result = recordCompletion(result, c.Status.HostedClusterResult.Version)
+	completed := metav1.NewTime(r.now())
+	result.CompletedTime = &completed
+	return r.writeStatus(ctx, c, result, requeuePending,
+		newCondition(privatev1.ControlPlaneUpgradeAccepted, metav1.ConditionFalse, "UpgradeCompleted", "The control plane reached the target version and is healthy"),
+		newCondition(conditionAvailable, metav1.ConditionFalse, "UpgradeCompleted", "The control plane reached the target version"),
+		newCondition(conditionProgressing, metav1.ConditionFalse, "UpgradeCompleted", "The control plane reached the target version and is healthy"),
+		newCondition(conditionDegraded, metav1.ConditionFalse, "AsExpected", ""))
 }
 
 // observeExisting adopts a rollout already present in HyperShift feedback. It
@@ -288,10 +309,13 @@ func (r *Reconciler) observeExisting(ctx context.Context, c *privatev1.Cluster, 
 	if result == nil || result.TargetVersion != target {
 		result = recordActiveTarget(c.Status.ControlPlaneUpgrade, target)
 	}
-	progressing, degraded, retry := upgradeProgress(result, c.Status.HostedClusterResult.ObservedConditions)
+	progressing, degraded, retry := upgradeProgress(c, result)
+	if upgradeReadyToComplete(c, result) {
+		return r.finishUpgrade(ctx, c, result)
+	}
 	accepted, approvalReason := metav1.ConditionTrue, "UpgradeAccepted"
 	if c.Spec.Release.Version != target {
-		accepted, approvalReason = metav1.ConditionFalse, "WaitingForCurrentUpgrade"
+		accepted, approvalReason = metav1.ConditionFalse, privatev1.ControlPlaneUpgradeObservingReason
 	}
 
 	return r.writeStatus(ctx, c, result, retry,

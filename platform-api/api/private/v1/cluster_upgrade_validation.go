@@ -14,6 +14,9 @@ import (
 const (
 	ControlPlaneUpgradeAccepted  = "ControlPlaneUpgradeAccepted"
 	ControlPlaneUpgradeSubmitted = "ControlPlaneUpgradeSubmitted"
+	// ControlPlaneUpgradeObservingReason retains ownership of an adopted rollout
+	// without approving a different release requested in spec.
+	ControlPlaneUpgradeObservingReason = "WaitingForCurrentUpgrade"
 	// IAMPermissionsReady reports whether the target release's IAM contract
 	// authorizes dispatch. The hc dispatcher owns it for Clusters.
 	IAMPermissionsReady = "IAMPermissionsReady"
@@ -64,7 +67,7 @@ func ReleaseMatches(requested, concrete string) bool {
 // accepted. HostedCluster feedback also protects upgrades started before this
 // approval protocol was deployed.
 func ClusterUpgradeActive(cluster *Cluster) bool {
-	if meta.IsStatusConditionTrue(cluster.Status.Conditions, ControlPlaneUpgradeAccepted) {
+	if meta.IsStatusConditionTrue(cluster.Status.Conditions, ControlPlaneUpgradeAccepted) || ClusterUpgradeObservingExisting(cluster) {
 		return true
 	}
 	hc := cluster.Status.HostedClusterResult
@@ -74,6 +77,15 @@ func ClusterUpgradeActive(cluster *Cluster) bool {
 	current, currentErr := utilversion.ParseSemantic(hc.Version)
 	desired, desiredErr := utilversion.ParseSemantic(hc.DesiredVersion)
 	return currentErr != nil || desiredErr != nil || current.LessThan(desired)
+}
+
+// ClusterUpgradeObservingExisting keeps an adopted rollout locked until its
+// controller records healthy completion, even after the version strings match.
+func ClusterUpgradeObservingExisting(cluster *Cluster) bool {
+	accepted := meta.FindStatusCondition(cluster.Status.Conditions, ControlPlaneUpgradeAccepted)
+	result := cluster.Status.ControlPlaneUpgrade
+	return accepted != nil && accepted.Status == "False" && accepted.Reason == ControlPlaneUpgradeObservingReason &&
+		result != nil && result.TargetVersion != "" && result.CompletedTime == nil
 }
 
 // ClusterReleaseApproved permits initial installation, continued reconciliation
