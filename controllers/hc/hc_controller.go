@@ -262,10 +262,10 @@ func (r *Reconciler) manifestInput(cluster *privatev1.Cluster) (manifest.Input, 
 		}
 	}
 
-	ingress := ingressState{enabled: ingressEmail != ""}
-	ingress.includeCertificate = ingress.enabled && ingressCertificateRequested(cluster)
+	ingress := ingressState{enabled: ingressSpecEnabled(cluster)}
+	ingress.includeCertificate = ingress.enabled && defaultIngressCertificateRequested(cluster)
 	ingress.includeDefaultCert = ingress.includeCertificate &&
-		(ingressCertificateReady(cluster) || ingressDefaultCertificateApplied(cluster))
+		(defaultIngressCertificateIssued(cluster) || defaultIngressCertificateApplied(cluster))
 
 	// TODO: CreatedBy is not yet in the orlop ClusterSpec.
 	return manifest.Input{
@@ -522,7 +522,17 @@ func (r *Reconciler) setWaitingConditions(cluster *privatev1.Cluster, reason, me
 		Message:            message,
 		ObservedGeneration: gen,
 	})
-	return a || b
+	var c bool
+	if ingressSpecEnabled(cluster) {
+		c = meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
+			Type:               "DefaultIngressReady",
+			Status:             metav1.ConditionUnknown,
+			Reason:             reason,
+			Message:            message,
+			ObservedGeneration: gen,
+		})
+	}
+	return a || b || c
 }
 
 // applyStatusConditions derives conditions from the resource status and writes them to the cluster.
@@ -555,7 +565,7 @@ func (r *Reconciler) applyStatusConditions(cluster *privatev1.Cluster, mwStatus 
 		e, f := false, false
 		if enableIngress {
 			e = meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-				Type:               "IngressCredentialsReady",
+				Type:               "DefaultIngressCredentialsReady",
 				Status:             metav1.ConditionFalse,
 				Reason:             "ResourcesNotFound",
 				Message:            "Resources have not been applied yet",
@@ -564,7 +574,17 @@ func (r *Reconciler) applyStatusConditions(cluster *privatev1.Cluster, mwStatus 
 		}
 		if ingressCertRequested {
 			f = meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-				Type:               "IngressCertificateReady",
+				Type:               "DefaultIngressCertificateIssued",
+				Status:             metav1.ConditionFalse,
+				Reason:             "ResourcesNotFound",
+				Message:            "Resources have not been applied yet",
+				ObservedGeneration: gen,
+			})
+		}
+		var i bool
+		if enableIngress {
+			i = meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
+				Type:               "DefaultIngressReady",
 				Status:             metav1.ConditionFalse,
 				Reason:             "ResourcesNotFound",
 				Message:            "Resources have not been applied yet",
@@ -572,7 +592,7 @@ func (r *Reconciler) applyStatusConditions(cluster *privatev1.Cluster, mwStatus 
 			})
 		}
 		g := applyBackendCondition(cluster, backendNotFoundCondition(cluster, gen))
-		return a || b || c || e || f || g, nil
+		return a || b || c || e || f || i || g, nil
 	}
 
 	// Derive ResourcesApplied from top-level conditions.
@@ -679,91 +699,10 @@ func (r *Reconciler) applyStatusConditions(cluster *privatev1.Cluster, mwStatus 
 
 	changed := a || b || d || resultChanged
 	changed = applyBackendCondition(cluster, backend) || changed
-	changed = applyIngressConditions(cluster, mwStatus, ingressCredentials, ingressDefaultCert,
+	changed = applyIngressConditions(cluster, mwStatus, enableIngress, ingressCredentials, ingressDefaultCert,
 		ingressCertRequested, ingressCertApplied, hasHCFeedback, clusterNS, gen) || changed
 
 	return changed, nil
-}
-
-// applyIngressConditions writes the Gecko-owned ingress conditions: the
-// HyperShift-observed credentials and default-certificate sync, the
-// cert-manager certificate readiness, and the locally-owned reference marker.
-func applyIngressConditions(cluster *privatev1.Cluster, mwStatus *transport.Status, ingressCredentials, ingressDefaultCert *metav1.Condition,
-	ingressCertRequested, ingressCertApplied, hasHCFeedback bool, clusterNS string, gen int64) bool {
-	changed := false
-	if ingressCredentials != nil {
-		changed = meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-			Type:               "IngressCredentialsReady",
-			Status:             ingressCredentials.Status,
-			Reason:             ingressCredentials.Reason,
-			Message:            ingressCredentials.Message,
-			ObservedGeneration: gen,
-		}) || changed
-	}
-	if ingressDefaultCert != nil {
-		changed = meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-			Type:               "IngressDefaultCertificateReady",
-			Status:             ingressDefaultCert.Status,
-			Reason:             ingressDefaultCert.Reason,
-			Message:            ingressDefaultCert.Message,
-			ObservedGeneration: gen,
-		}) || changed
-	}
-	if ingressCertRequested {
-		ingressCertStatus, ingressCertReason, ingressCertMessage := certificateReadyCondition(mwStatus.ResourceStatuses,
-			transport.ResourceKey("cert-manager.io", "v1", "certificates", clusterNS, "ingress-default-cert"))
-		changed = meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-			Type:               "IngressCertificateReady",
-			Status:             metav1.ConditionStatus(ingressCertStatus),
-			Reason:             ingressCertReason,
-			Message:            ingressCertMessage,
-			ObservedGeneration: gen,
-		}) || changed
-	}
-	// The reference marker is owned by Gecko, not derived from HyperShift
-	// feedback: HyperShift can only report IngressDefaultCertificateSynced
-	// after the reference has been applied, so a feedback-derived marker could
-	// not cover the window between the first apply and the first report.
-	if ingressCertApplied {
-		changed = meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-			Type:               "IngressDefaultCertificateApplied",
-			Status:             metav1.ConditionTrue,
-			Reason:             "ReferenceApplied",
-			Message:            "HostedCluster references the ingress default certificate",
-			ObservedGeneration: gen,
-		}) || changed
-	}
-	// When fresh HostedCluster feedback omits an ingress observation that was
-	// previously reported, mark the derived condition Unknown rather than
-	// leaving the last value in place: conditions are consumed by automations
-	// and must not go stale. A missing feedback document (empty read) is not
-	// evidence the observation disappeared, so the reset only applies to fresh
-	// feedback.
-	if hasHCFeedback {
-		if ingressCredentials == nil {
-			changed = resetConditionToUnknown(cluster, "IngressCredentialsReady", "IngressCredentialsFound", gen) || changed
-		}
-		if ingressDefaultCert == nil {
-			changed = resetConditionToUnknown(cluster, "IngressDefaultCertificateReady", "IngressDefaultCertificateSynced", gen) || changed
-		}
-	}
-	return changed
-}
-
-// resetConditionToUnknown marks an existing condition Unknown, reporting which
-// HyperShift observation is no longer provided. Conditions that do not exist
-// yet are left absent.
-func resetConditionToUnknown(cluster *privatev1.Cluster, conditionType, observation string, gen int64) bool {
-	if meta.FindStatusCondition(cluster.Status.Conditions, conditionType) == nil {
-		return false
-	}
-	return meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-		Type:               conditionType,
-		Status:             metav1.ConditionUnknown,
-		Reason:             "ObservationNotReported",
-		Message:            "HyperShift is not reporting " + observation,
-		ObservedGeneration: gen,
-	})
 }
 
 // certificateReadyCondition derives a Ready-style condition from a cert-manager
@@ -781,43 +720,6 @@ func certificateReadyCondition(statuses map[string]map[string]string, key string
 		}
 	}
 	return status, reason, message
-}
-
-// observedHCCondition returns a condition from the previous reconciliation's
-// HostedCluster feedback.
-func observedHCCondition(cluster *privatev1.Cluster, conditionType string) *metav1.Condition {
-	if cluster.Status.HostedClusterResult == nil {
-		return nil
-	}
-	return meta.FindStatusCondition(cluster.Status.HostedClusterResult.ObservedConditions, conditionType)
-}
-
-// ingressCertificateRequested reports whether the ingress Certificate has been
-// requested. HyperShift reports GCPACMECNAMEAvailable=True once the ACME
-// delegation CNAME exists. Once the Certificate has reported status, keep
-// managing it even if feedback is momentarily absent.
-func ingressCertificateRequested(cluster *privatev1.Cluster) bool {
-	if c := observedHCCondition(cluster, "GCPACMECNAMEAvailable"); c != nil && c.Status == metav1.ConditionTrue {
-		return true
-	}
-	return meta.FindStatusCondition(cluster.Status.Conditions, "IngressCertificateReady") != nil
-}
-
-// ingressCertificateReady reports whether cert-manager produced the ingress
-// serving secret.
-func ingressCertificateReady(cluster *privatev1.Cluster) bool {
-	c := meta.FindStatusCondition(cluster.Status.Conditions, "IngressCertificateReady")
-	return c != nil && c.Status == metav1.ConditionTrue
-}
-
-// ingressDefaultCertificateApplied reports whether the HostedCluster already
-// references the ingress Certificate. Once referenced, keep the reference so a
-// transient feedback gap cannot remove it. The marker is set by Gecko when the
-// reference is rendered, not derived from HyperShift feedback, so it also
-// covers the window before HyperShift first reports the reference.
-func ingressDefaultCertificateApplied(cluster *privatev1.Cluster) bool {
-	c := meta.FindStatusCondition(cluster.Status.Conditions, "IngressDefaultCertificateApplied")
-	return c != nil && c.Status == metav1.ConditionTrue
 }
 
 // applyHostedClusterResult writes HC-owned HostedCluster feedback to

@@ -624,6 +624,30 @@ func TestConverter_FilterNonPublicConditions(t *testing.T) {
 			},
 		},
 		{
+			name: "keeps DefaultIngressReady for Cluster",
+			kind: "Cluster",
+			obj: newTestObject(
+				withStatus(map[string]interface{}{
+					"conditions": []interface{}{
+						map[string]interface{}{"type": "DefaultIngressReady", "status": "False"},
+						map[string]interface{}{"type": "DefaultIngressCredentialsReady", "status": "False"},
+						map[string]interface{}{"type": "DefaultIngressCertificateSynced", "status": "True"},
+					},
+				}),
+			),
+			validate: func(t *testing.T, obj *unstructured.Unstructured) {
+				status := obj.Object["status"].(map[string]interface{})
+				conditions := status["conditions"].([]interface{})
+				if len(conditions) != 1 {
+					t.Fatalf("Expected 1 public condition, got %d", len(conditions))
+				}
+				conditionType := conditions[0].(map[string]interface{})["type"].(string)
+				if conditionType != "DefaultIngressReady" {
+					t.Errorf("Expected DefaultIngressReady, got %v", conditionType)
+				}
+			},
+		},
+		{
 			name: "keeps only public conditions for NodePool (object array)",
 			kind: "NodePool",
 			obj: newTestObject(
