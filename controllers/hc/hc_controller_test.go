@@ -176,13 +176,15 @@ func (m *mockStoreClient) IsObjectNamespaced(_ runtime.Object) (bool, error) { r
 type errTransport struct {
 	applyErr         error
 	applyResult      *transport.Status
+	applyCalls       []mock.ApplyCall
 	deleteErr        error
 	deleteStatus     *transport.DeleteStatus
 	deleteStatusErr  error
 	cleanupDeleteErr error
 }
 
-func (e *errTransport) Apply(_ context.Context, _, _ string, _ [][]byte) (*transport.Status, error) {
+func (e *errTransport) Apply(_ context.Context, targetCluster, groupKey string, manifests [][]byte) (*transport.Status, error) {
+	e.applyCalls = append(e.applyCalls, mock.ApplyCall{TargetCluster: targetCluster, GroupKey: groupKey, Manifests: manifests})
 	return e.applyResult, e.applyErr
 }
 func (e *errTransport) Observe(_ context.Context, _, _ string, _ []transport.ResourceRef) error {
@@ -1750,6 +1752,87 @@ func TestReconcile_ApprovedUpgradePersistsDispatchBoundaryBeforeApply(t *testing
 			require.Equal(t, metav1.ConditionUnknown, meta.FindStatusCondition(store.statusWriter.captured.(*privatev1.Cluster).Status.Conditions, privatev1.ControlPlaneUpgradeSubmitted).Status)
 		})
 	}
+}
+
+func TestReconcile_UpgradeDispatchErrorRetriesSameTarget(t *testing.T) {
+	for _, source := range []string{privatev1.TargetSourceAutomatic, privatev1.TargetSourceCustomer} {
+		t.Run(source, func(t *testing.T) {
+			cluster := buildReadyCluster("cluster-abc", "4.22.20")
+			cluster.Status.HostedClusterResult = &privatev1.HostedClusterResult{Version: "4.22.19", DesiredVersion: "4.22.19"}
+			requested := metav1.NewTime(time.Now().Add(-30 * 24 * time.Hour))
+			cluster.Status.ControlPlaneUpgrade = &privatev1.ControlPlaneUpgradeResult{
+				TargetVersion: "4.22.20", TargetSource: source, RequestedTime: &requested,
+			}
+			meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
+				Type: privatev1.ControlPlaneUpgradeAccepted, Status: metav1.ConditionTrue, ObservedGeneration: cluster.Generation,
+			})
+			meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
+				Type: privatev1.ControlPlaneUpgradeSubmitted, Status: metav1.ConditionUnknown, Reason: "Dispatching", ObservedGeneration: cluster.Generation,
+			})
+			tr := &errTransport{applyErr: fmt.Errorf("private backend error: %w", context.DeadlineExceeded)}
+			r, store := buildReconciler(t, cluster, nil, tr, nil)
+			for range 3 {
+				_, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				persistCapturedStatus(t, store)
+				submitted := meta.FindStatusCondition(store.cluster.Status.Conditions, privatev1.ControlPlaneUpgradeSubmitted)
+				require.Equal(t, metav1.ConditionUnknown, submitted.Status)
+				require.Equal(t, "DispatchUnconfirmed", submitted.Reason)
+				require.NotContains(t, submitted.Message, "private backend")
+				require.True(t, privatev1.ClusterUpgradeActive(store.cluster))
+				require.Equal(t, "4.22.20", store.cluster.Spec.Release.Version)
+				require.Equal(t, requested, *store.cluster.Status.ControlPlaneUpgrade.RequestedTime)
+				require.False(t, store.updateCalled)
+				// Restart with the same persisted target and no elapsed-time deadline.
+				r = hc.New(tr, testLogger(t), store, nil, "", "")
+			}
+			require.Len(t, tr.applyCalls, 3)
+			for _, call := range tr.applyCalls[1:] {
+				require.Equal(t, tr.applyCalls[0], call)
+			}
+			tr.applyErr, tr.applyResult = nil, &transport.Status{Stale: true}
+			_, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+			require.NoError(t, err)
+			persistCapturedStatus(t, store)
+			submitted := meta.FindStatusCondition(store.cluster.Status.Conditions, privatev1.ControlPlaneUpgradeSubmitted)
+			require.Equal(t, metav1.ConditionTrue, submitted.Status)
+			require.Equal(t, "Dispatched", submitted.Reason)
+			require.True(t, privatev1.ClusterUpgradeActive(store.cluster), "delivery acknowledgement is not upgrade completion")
+		})
+	}
+}
+
+func TestReconcile_UpgradeDispatchErrorPreservesErrors(t *testing.T) {
+	for _, statusErr := range []error{conflictErr(), fmt.Errorf("status unavailable")} {
+		t.Run(statusErr.Error(), func(t *testing.T) {
+			cluster := buildReadyCluster("cluster-abc", "4.22.20")
+			cluster.Status.HostedClusterResult = &privatev1.HostedClusterResult{Version: "4.22.19", DesiredVersion: "4.22.19"}
+			cluster.Status.ControlPlaneUpgrade = &privatev1.ControlPlaneUpgradeResult{TargetVersion: "4.22.20"}
+			meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{Type: privatev1.ControlPlaneUpgradeAccepted, Status: metav1.ConditionTrue})
+			meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{Type: privatev1.ControlPlaneUpgradeSubmitted, Status: metav1.ConditionUnknown})
+			tr := &errTransport{applyErr: context.DeadlineExceeded}
+			r, _ := buildReconciler(t, cluster, nil, tr, statusErr)
+			_, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorIs(t, err, statusErr)
+			require.Len(t, tr.applyCalls, 1)
+		})
+	}
+}
+
+func TestReconcile_ConfirmedDispatchErrorKeepsAcknowledgement(t *testing.T) {
+	cluster := buildReadyCluster("cluster-abc", "4.22.20")
+	cluster.Status.HostedClusterResult = &privatev1.HostedClusterResult{Version: "4.22.19", DesiredVersion: "4.22.20"}
+	cluster.Status.ControlPlaneUpgrade = &privatev1.ControlPlaneUpgradeResult{TargetVersion: "4.22.20"}
+	meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{Type: privatev1.ControlPlaneUpgradeAccepted, Status: metav1.ConditionTrue})
+	meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{Type: privatev1.ControlPlaneUpgradeSubmitted, Status: metav1.ConditionTrue, Reason: "Dispatched"})
+	tr := &errTransport{applyErr: context.DeadlineExceeded}
+	r, store := buildReconciler(t, cluster, nil, tr, nil)
+	_, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, privatev1.ClusterUpgradeActive(store.cluster))
+	require.True(t, meta.IsStatusConditionTrue(store.cluster.Status.Conditions, privatev1.ControlPlaneUpgradeSubmitted))
+	require.False(t, store.statusWriter.called, "a later delivery error cannot undo known submission")
 }
 
 func TestReconcile_AutomaticPreparationDoesNotDispatchTarget(t *testing.T) {

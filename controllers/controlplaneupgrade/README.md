@@ -47,6 +47,22 @@ the unsubmitted platform-selected target cannot later be mistaken for manual int
 completion. Recovery after a dispatched, failed upgrade requires operational
 intervention; changing the desired release is not an implicit rollback.
 
+An unconfirmed transport delivery reports
+`ControlPlaneUpgradeSubmitted=Unknown` with reason `DispatchUnconfirmed` and
+retries the same approved target through the normal controller error backoff.
+There is no overall delivery retry deadline or attempt limit. A later transport
+error does not reset an already confirmed Submitted=True. Transport error details
+stay in controller logs; the public condition uses a fixed message.
+
+After dispatch starts, upgrade progress is Unknown until HostedCluster feedback
+names the approved target, rather than inferred from the previous release's
+conditions. An explicit `ClusterVersionReleaseAccepted=False` reports
+`ReleaseNotAccepted`; missing or
+Unknown acceptance feedback retains that failure. Matching affirmative acceptance
+clears the current error. Successful completion also requires affirmative health
+and `ClusterVersionProgressing=False`; missing or Unknown progress cannot unlock
+the attempt.
+
 An unsubmitted automatic upgrade retains its approved target during catalog
 rejection and retries version resolution every five minutes. The upgrade
 controller rechecks health and maintenance while waiting. After 20 minutes it
@@ -61,6 +77,11 @@ rollout capacity. A denied gate retains normalized customer intent in spec and r
 implement a fleet-wide semaphore, quota, reservation, or release coordinator.
 A future gate must reserve capacity idempotently for the Cluster and target,
 including retries after an approval-write conflict.
+Once approved, delivery retries and error observation retain that same admission
+and do not call the gate again. A future reservation coordinator must retain the
+slot through uncertain delivery and post-dispatch failure, releasing it only
+after matching healthy completion or proven pre-dispatch cancellation. Reporting
+an error or exhausting a transport request's deadline does not release capacity.
 
 This API represents current desired configuration and conditions. It has no
 separate upgrade-request resource, operation queue, or attempt history.
