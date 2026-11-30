@@ -67,11 +67,20 @@ release rejection or stopping observation.
 
 Gecko-approved and adopted rollouts share the same completion check: matching
 versions, affirmative availability and no degradation, and
-`ClusterVersionProgressing=False`. An adopted rollout whose target differs from
-spec keeps `ControlPlaneUpgradeAccepted=False/WaitingForCurrentUpgrade`, which
+`ClusterVersionProgressing=False`. An adopted rollout keeps
+`ControlPlaneUpgradeAccepted=False/WaitingForCurrentUpgrade`, which
 retains the release lock until the controller records healthy completion. Matching
 version strings alone cannot release it, including after a restart. Observation
 does not approve or rewrite the different release requested in spec.
+
+An adopted observation follows a valid newer HostedCluster desired version,
+including when polling misses an intermediate rollout. The newer target replaces
+the previous observation without marking the old target complete or carrying its
+failure forward. Missing, invalid, or older desired feedback retains the current
+target and waits for matching feedback. Adoption stays observation-only even when
+the target matches spec, so later external advances can still be followed.
+Upgrades approved by Gecko retain their exact approved target. Both paths require
+matching healthy feedback before completion.
 
 An unsubmitted automatic upgrade retains its approved target during catalog
 rejection and retries version resolution every five minutes. The upgrade

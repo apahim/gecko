@@ -303,8 +303,16 @@ func (r *Reconciler) finishUpgrade(ctx context.Context, c *privatev1.Cluster, re
 }
 
 // observeExisting adopts a rollout already present in HyperShift feedback. It
-// records the lock; HostedCluster feedback is evidence of existing dispatch.
+// follows valid forward target changes without authorizing Gecko dispatch.
+// Missing, invalid, or older desired feedback retains the observation and lock.
 func (r *Reconciler) observeExisting(ctx context.Context, c *privatev1.Cluster, target string) (reconcile.Result, error) {
+	if privatev1.ClusterUpgradeObservingExisting(c) {
+		previous, previousErr := utilversion.ParseSemantic(target)
+		desired, desiredErr := utilversion.ParseSemantic(c.Status.HostedClusterResult.DesiredVersion)
+		if previousErr == nil && desiredErr == nil && previous.LessThan(desired) {
+			target = c.Status.HostedClusterResult.DesiredVersion
+		}
+	}
 	result := c.Status.ControlPlaneUpgrade.DeepCopy()
 	if result == nil || result.TargetVersion != target {
 		result = recordActiveTarget(c.Status.ControlPlaneUpgrade, target)
@@ -313,13 +321,8 @@ func (r *Reconciler) observeExisting(ctx context.Context, c *privatev1.Cluster, 
 	if upgradeReadyToComplete(c, result) {
 		return r.finishUpgrade(ctx, c, result)
 	}
-	accepted, approvalReason := metav1.ConditionTrue, "UpgradeAccepted"
-	if c.Spec.Release.Version != target {
-		accepted, approvalReason = metav1.ConditionFalse, privatev1.ControlPlaneUpgradeObservingReason
-	}
-
 	return r.writeStatus(ctx, c, result, retry,
-		newCondition(privatev1.ControlPlaneUpgradeAccepted, accepted, approvalReason, "An existing control-plane rollout is active"),
+		newCondition(privatev1.ControlPlaneUpgradeAccepted, metav1.ConditionFalse, privatev1.ControlPlaneUpgradeObservingReason, "An existing control-plane rollout is active"),
 		newCondition(conditionAvailable, metav1.ConditionFalse, "UpgradeInProgress", progressing.Message),
 		progressing, degraded)
 }
