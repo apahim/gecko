@@ -6,7 +6,7 @@ type IAMDispatchState struct {
 	// pending is a durably committed, possibly partially delivered intent.
 	// +optional
 	Pending *IAMDispatchReceipt `json:"pending,omitempty"`
-	// dispatched is the last target observed after a non-stale delivery.
+	// dispatched is the last target whose dispatch write the transport accepted.
 	// +optional
 	Dispatched *IAMDispatchReceipt `json:"dispatched,omitempty"`
 }

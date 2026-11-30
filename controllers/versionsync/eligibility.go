@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/openshift-online/gecko/controllers/util/catalog"
 	"github.com/openshift-online/gecko/controllers/util/logger"
 	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
 
@@ -17,10 +18,8 @@ const (
 	availabilityReasonAvailable          = "Available"
 	availabilityReasonMetadataIncomplete = "ReleaseMetadataIncomplete"
 	availabilityReasonTemplateMissing    = "TemplateReferenceMissing"
-	availabilityReasonTemplateUnverified = "TemplateUnverified"
-	availabilityReasonTemplateStale      = "TemplateReferenceStale"
-	availabilityReasonTemplateInvalid    = "TemplateReferenceInvalid"
-	availabilityReasonReviewRequired     = "TemplateReferenceReviewRequired"
+	availabilityReasonTemplateInvalid    = catalog.ReasonTemplateReferenceInvalid
+	availabilityReasonReviewRequired     = catalog.ReasonTemplateReferenceReviewRequired
 )
 
 // versionAvailability computes the Available condition for one Version. True
@@ -76,29 +75,13 @@ func versionAvailability(version *privatev1.Version, templates []privatev1.WIFCo
 		condition.Message = fmt.Sprintf("Pinned template boundary %q is below the highest applicable boundary %q; the reference is immutable and requires review", pin.Name, floor.Name)
 		return condition
 	}
-	if string(floor.UID) != pin.UID {
-		condition.Reason = availabilityReasonTemplateStale
-		condition.Message = fmt.Sprintf("Pinned template %q no longer identifies the retained catalog resource", pin.Name)
-		return condition
-	}
-	digest, err := privatev1.WIFConfigDigest(floor.Spec)
-	if err != nil {
-		// Defensive: the digest protocol guards its own invariants and the
-		// contract fields are plain strings, so this is not reachable for
-		// stored contracts. Report it distinctly instead of claiming the pin
-		// no longer matches a boundary that never digested.
-		condition.Reason = availabilityReasonTemplateInvalid
-		condition.Message = fmt.Sprintf("The contract digest of the highest applicable IAM template boundary %q cannot be computed", floor.Name)
-		return condition
-	}
-	if digest != pin.Digest {
-		condition.Reason = availabilityReasonTemplateStale
-		condition.Message = fmt.Sprintf("Pinned template %q no longer matches the catalog contract digest", pin.Name)
-		return condition
-	}
-	if !privatev1.IsWIFConfigVerified(floor.Spec) {
-		condition.Reason = availabilityReasonTemplateUnverified
-		condition.Message = fmt.Sprintf("Template %q is not verified for new use", pin.Name)
+	// The pinned template's identity, contract digest and verification are
+	// observed through the same shared ladder the dispatch boundary uses, so
+	// the Version's Available condition and the boundary verdict can never
+	// drift apart.
+	if reason, message := catalog.VerifyPinnedTemplate(floor, *pin); reason != "" {
+		condition.Reason = reason
+		condition.Message = message
 		return condition
 	}
 	condition.Status = metav1.ConditionTrue

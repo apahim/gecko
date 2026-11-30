@@ -27,6 +27,7 @@ func NewCommand(rf *setup.RootFlags) *cobra.Command {
 		pullSecretStoreName string
 		pullSecretGCPKey    string
 		spannerEtcdEnabled  bool
+		iamEnforcement      bool
 	)
 
 	cmd := &cobra.Command{
@@ -61,7 +62,9 @@ func NewCommand(rf *setup.RootFlags) *cobra.Command {
 			}
 
 			rec := hc.New(t, log, mgr.GetClient(), customerLabels, pullSecretStoreName, pullSecretGCPKey,
-				hc.WithSpannerEtcd(spannerEtcdEnabled))
+				hc.WithSpannerEtcd(spannerEtcdEnabled)).
+				WithIAMDispatchEnforcement(iamEnforcement).
+				WithCatalogReader(mgr.GetAPIReader())
 
 			if err := ctrl.NewControllerManagedBy(mgr).
 				For(&privatev1.Cluster{}).
@@ -79,6 +82,7 @@ func NewCommand(rf *setup.RootFlags) *cobra.Command {
 	cmd.Flags().StringVar(&customerLabelsFile, "customer-labels-file", "", "Path to JSON file containing customer-facing GCP resource labels (omit to disable)")
 	cmd.Flags().StringVar(&pullSecretStoreName, "pull-secret-store-name", "gcp-secret-manager", "External Secrets ClusterSecretStore name for HostedCluster pull secret")
 	cmd.Flags().StringVar(&pullSecretGCPKey, "pull-secret-gcp-key", "default-openshift-pull-secret", "GCP Secret Manager key used for HostedCluster pull secret")
+	cmd.Flags().BoolVar(&iamEnforcement, "iam-dispatch-enforcement", false, "Gate new installation and upgrade dispatch on the IAM dispatch predicate (staged activation; receipts and requirements views are maintained even while disabled)")
 
 	cmd.Flags().BoolVar(&spannerEtcdEnabled, "spanner-etcd-enabled", false,
 		"Use socketcd's Spanner-backed Unmanaged etcd instead of Managed etcd for clusters selected as new. "+
