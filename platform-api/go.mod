@@ -11,7 +11,7 @@ require (
 	github.com/lib/pq v1.12.3
 	github.com/open-feature/go-sdk v1.20.0
 	github.com/open-feature/go-sdk-contrib/providers/flagd v0.8.1
-	github.com/openshift-online/gecko/orlop v0.0.0-00010101000000-000000000000
+	github.com/openshift-online/gecko/orlop v0.1.0
 	golang.org/x/text v0.44.0
 	k8s.io/apiextensions-apiserver v0.37.2
 	k8s.io/apimachinery v0.37.2
