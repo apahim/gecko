@@ -209,8 +209,14 @@ revocation never recalls a committed rollout. When enforcement later activates,
 already-committed targets are grandfathered and only new targets are gated.
 
 The dispatcher-owned conditions `IAMPermissionsReady` (Cluster) and
-`NodePoolIAMPermissionsReady` (NodePool) report the gate result. They are only
-written while enforcement is enabled, in the same pre-Apply status write.
+`NodePoolIAMPermissionsReady` (NodePool) report the gate result. They are
+recorded in both enforcement modes — with enforcement disabled the condition
+is informational and persisted by the regular post-Apply status write, so
+staged activation can observe what would block — and their reason never
+claims a coverage assertion that was not made: `IAMPermissionsReady` is used
+only when the Cluster asserts the pinned contract, `IAMDispatchCommitted`
+when a committed receipt authorizes an unasserted target, and `IAMNotGated`
+for continued reconciliation of the observed release.
 
 ### Staged activation
 

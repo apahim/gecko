@@ -2417,6 +2417,14 @@ func TestReconcile_IAMGateConditionRecordedWithEnforcementDisabled(t *testing.T)
 	_, err = r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
 	require.NoError(t, err)
 	require.Len(t, tr.ApplyCalls, 1, "disabled-mode dispatch is preserved: a false condition never blocks")
+
+	// After Apply the condition must not claim an assertion that was not
+	// made: the Cluster never asserted the contract, so the True condition
+	// reports the committed receipt's authority instead.
+	gate = meta.FindStatusCondition(store.statusWriter.captured.(*privatev1.NodePool).Status.Conditions, privatev1.NodePoolIAMPermissionsReady)
+	require.NotNil(t, gate)
+	require.Equal(t, metav1.ConditionTrue, gate.Status)
+	require.Equal(t, privatev1.IAMDispatchCommitted, gate.Reason, "an unasserted committed target reports receipt authority, not a coverage assertion")
 }
 
 // Catalog aging after commitment: the committed receipt keeps delivery
@@ -2445,6 +2453,7 @@ func TestReconcile_IAMCommittedTargetRedeliveredAfterCatalogRemoval(t *testing.T
 	gate := meta.FindStatusCondition(captured.Status.Conditions, privatev1.NodePoolIAMPermissionsReady)
 	require.NotNil(t, gate)
 	require.Equal(t, metav1.ConditionTrue, gate.Status, "a committed target keeps delivery authority after catalog aging")
+	require.Equal(t, privatev1.IAMDispatchCommitted, gate.Reason, "an unasserted committed target reports receipt authority, not a coverage assertion")
 
 	persistCapturedNPStatus(t, store)
 	_, err = r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
@@ -2468,4 +2477,74 @@ func TestReconcile_IAMCommittedTargetRedeliveredAfterCatalogRemoval(t *testing.T
 	require.Equal(t, metav1.ConditionFalse, gate.Status)
 	require.Equal(t, privatev1.VersionIAMUnavailable, gate.Reason)
 	require.Contains(t, gate.Message, "VersionNotFoundInCatalog")
+}
+
+// The installer boundary evaluates the channel group the resolved payload was
+// resolved against, not the current spec group: a spec group change that has
+// not yet been re-resolved must not re-evaluate the same payload under a group
+// it was not resolved in, or record receipts against it. The spec group stays
+// authoritative at the scheduling boundary.
+func TestReconcile_IAMDispatchUsesResolvedChannelGroup(t *testing.T) {
+	np := testNodePool("4.22.16")
+	np.SetUID(types.UID("np-uid-1234"))
+	np.SetResourceVersion("1")
+	np.Spec.Release.ChannelGroup = "stable" // changed after resolution
+	np.Status.VersionResolution.ChannelGroup = "fast"
+	cluster := coveredTestCluster()
+	tr := mock.New()
+	r, store := buildReconciler(t, np, cluster, tr, nil, nil, nil)
+	store.version = npDispatchVersion(true, "")
+	store.version.Spec.ChannelGroups = []string{"fast"}
+	r.WithIAMDispatchEnforcement(true)
+
+	_, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+	require.NoError(t, err)
+	require.Empty(t, tr.ApplyCalls, "the first pass persists the receipt before Apply")
+	captured := store.statusWriter.captured.(*privatev1.NodePool)
+	require.NotNil(t, captured.Status.IAMDispatch.Pending, "the payload is evaluated in the group it was resolved in")
+	require.Equal(t, "fast", captured.Status.IAMDispatch.Pending.ChannelGroup, "the receipt records the resolved channel group")
+
+	persistCapturedNPStatus(t, store)
+	_, err = r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+	require.NoError(t, err)
+	require.Len(t, tr.ApplyCalls, 1)
+}
+
+// A recreated Version must not inherit an old receipt's authority: when the
+// catalog serves an intent, the full receipt match is required, so a Version
+// recreated with a different template pin is new work even though the release
+// payload is unchanged. The payload-only commitment fallback applies only
+// when catalog aging has removed the Version entirely.
+func TestReconcile_IAMRecreatedVersionRequiresFreshCoverage(t *testing.T) {
+	recreatedPin := privatev1.WIFConfigTemplateReference{Name: "4.22.0-recreated", UID: "template-uid-2", Digest: npTemplateDigest(npTestTemplateSpec)}
+	recreatedTemplate := npObservedTemplate(true)
+	recreatedTemplate.Name = recreatedPin.Name
+	recreatedTemplate.UID = types.UID(recreatedPin.UID)
+
+	np := testNodePool("4.22.16")
+	np.SetUID(types.UID("np-uid-1234"))
+	np.SetResourceVersion("1")
+	np.Status.IAMDispatch = &privatev1.IAMDispatchState{Pending: &privatev1.IAMDispatchReceipt{
+		ObjectUID: string(np.UID), ClusterUID: string(coveredTestCluster().UID), ReleaseVersion: "4.22.16",
+		ReleaseImage: np.Status.VersionResolution.ReleaseImage, ChannelGroup: "stable", TemplateReference: npTestPin,
+	}}
+	cluster := coveredTestCluster() // asserts only the original pin
+	tr := mock.New()
+	r, store := buildReconciler(t, np, cluster, tr, nil, nil, nil)
+	store.version = npDispatchVersion(true, "")
+	store.version.Spec.WIFConfigTemplateReference = &recreatedPin
+	store.template = recreatedTemplate
+	r.WithIAMDispatchEnforcement(true)
+
+	result, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter)
+	require.Empty(t, tr.ApplyCalls, "a recreated pin must not inherit the old receipt's authority")
+	captured := store.statusWriter.captured.(*privatev1.NodePool)
+	require.Equal(t, npTestPin, captured.Status.IAMDispatch.Pending.TemplateReference, "the committed receipt is not replaced for a blocked target")
+	gate := meta.FindStatusCondition(captured.Status.Conditions, privatev1.NodePoolIAMPermissionsReady)
+	require.NotNil(t, gate)
+	require.Equal(t, metav1.ConditionFalse, gate.Status)
+	require.Equal(t, privatev1.WIFConfigUpdateRequired, gate.Reason)
+	require.Contains(t, gate.Message, recreatedPin.Name)
 }

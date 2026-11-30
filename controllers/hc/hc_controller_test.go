@@ -2376,6 +2376,7 @@ func TestReconcile_IAMEnforcementGatesUncommittedDesiredVersion(t *testing.T) {
 		gate := meta.FindStatusCondition(captured.Status.Conditions, privatev1.IAMPermissionsReady)
 		require.NotNil(t, gate)
 		require.Equal(t, metav1.ConditionTrue, gate.Status, "a committed legacy target keeps delivery authority")
+		require.Equal(t, privatev1.IAMPermissionsReady, gate.Reason, "an asserted committed target keeps reporting the coverage assertion")
 
 		persistCapturedStatus(t, store)
 		_, err = r.Reconcile(t.Context(), clusterReq(cluster.Name))
@@ -2440,6 +2441,7 @@ func TestReconcile_IAMCommittedTargetRedeliveredAfterCatalogRemoval(t *testing.T
 	gate := meta.FindStatusCondition(captured.Status.Conditions, privatev1.IAMPermissionsReady)
 	require.NotNil(t, gate)
 	require.Equal(t, metav1.ConditionTrue, gate.Status, "a committed target keeps delivery authority after catalog aging")
+	require.Equal(t, privatev1.IAMDispatchCommitted, gate.Reason, "an unasserted committed target reports receipt authority, not a coverage assertion")
 
 	persistCapturedStatus(t, store)
 	_, err = r.Reconcile(t.Context(), clusterReq(cluster.Name))
@@ -2461,4 +2463,94 @@ func TestReconcile_IAMCommittedTargetRedeliveredAfterCatalogRemoval(t *testing.T
 	require.Equal(t, metav1.ConditionFalse, gate.Status)
 	require.Equal(t, privatev1.VersionIAMUnavailable, gate.Reason)
 	require.Contains(t, gate.Message, "VersionNotFoundInCatalog")
+}
+
+// The installer boundary evaluates the channel group the resolved payload was
+// resolved against, not the current spec group: a spec group change that has
+// not yet been re-resolved must not re-evaluate the same payload under a group
+// it was not resolved in, or record receipts against it.
+func TestReconcile_IAMDispatchUsesResolvedChannelGroup(t *testing.T) {
+	cluster := coveredCluster("5.0.6")
+	cluster.Status.VersionResolution.ChannelGroup = "fast"
+	tr := mock.New()
+	r, store := buildReconciler(t, cluster, nil, tr, nil)
+	store.version = dispatchVersion("5.0.6", true, "")
+	store.version.Spec.ChannelGroups = []string{"fast"}
+	r.WithIAMDispatchEnforcement(true)
+
+	_, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+	require.NoError(t, err)
+	require.Empty(t, tr.ApplyCalls, "the first pass persists the receipt before Apply")
+	captured := store.statusWriter.captured.(*privatev1.Cluster)
+	require.NotNil(t, captured.Status.IAMDispatch.Pending, "the payload is evaluated in the group it was resolved in")
+	require.Equal(t, "fast", captured.Status.IAMDispatch.Pending.ChannelGroup, "the receipt records the resolved channel group")
+
+	persistCapturedStatus(t, store)
+	_, err = r.Reconcile(t.Context(), clusterReq(cluster.Name))
+	require.NoError(t, err)
+	require.Len(t, tr.ApplyCalls, 1)
+}
+
+// A recreated Version must not inherit an old receipt's authority: when the
+// catalog serves an intent, the full receipt match is required, so a Version
+// recreated with a different template pin is new work even though the release
+// payload is unchanged. The payload-only commitment fallback applies only
+// when catalog aging has removed the Version entirely.
+func TestReconcile_IAMRecreatedVersionRequiresFreshCoverage(t *testing.T) {
+	recreatedPin := privatev1.WIFConfigTemplateReference{Name: "5.0.0-recreated", UID: "template-uid-2", Digest: hcTemplateDigest(hcTestTemplateSpec)}
+	recreatedTemplate := hcObservedTemplate(true)
+	recreatedTemplate.Name = recreatedPin.Name
+	recreatedTemplate.UID = types.UID(recreatedPin.UID)
+
+	t.Run("uncovered recreated pin is blocked", func(t *testing.T) {
+		cluster := coveredCluster("5.0.6") // asserts only the original pin
+		cluster.Status.IAMDispatch = &privatev1.IAMDispatchState{Pending: &privatev1.IAMDispatchReceipt{
+			ObjectUID: string(cluster.UID), ClusterUID: string(cluster.UID), ReleaseVersion: "5.0.6",
+			ReleaseImage: cluster.Status.VersionResolution.ReleaseImage, ChannelGroup: "stable", TemplateReference: hcTestPin,
+		}}
+		tr := mock.New()
+		r, store := buildReconciler(t, cluster, nil, tr, nil)
+		store.version = dispatchVersion("5.0.6", true, "")
+		store.version.Spec.WIFConfigTemplateReference = &recreatedPin
+		store.template = recreatedTemplate
+		r.WithIAMDispatchEnforcement(true)
+
+		result, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+		require.NoError(t, err)
+		require.Equal(t, 15*time.Second, result.RequeueAfter)
+		require.Empty(t, tr.ApplyCalls, "a recreated pin must not inherit the old receipt's authority")
+		captured := store.statusWriter.captured.(*privatev1.Cluster)
+		require.Equal(t, hcTestPin, captured.Status.IAMDispatch.Pending.TemplateReference, "the committed receipt is not replaced for a blocked target")
+		gate := meta.FindStatusCondition(captured.Status.Conditions, privatev1.IAMPermissionsReady)
+		require.NotNil(t, gate)
+		require.Equal(t, metav1.ConditionFalse, gate.Status)
+		require.Equal(t, privatev1.WIFConfigUpdateRequired, gate.Reason)
+		require.Contains(t, gate.Message, recreatedPin.Name)
+	})
+
+	t.Run("asserted recreated pin dispatches", func(t *testing.T) {
+		cluster := coveredCluster("5.0.6")
+		cluster.Spec.Platform.GCP.IAM.TemplateApplications = []privatev1.WIFConfigTemplateReference{hcTestPin, recreatedPin}
+		cluster.Status.IAMDispatch = &privatev1.IAMDispatchState{Pending: &privatev1.IAMDispatchReceipt{
+			ObjectUID: string(cluster.UID), ClusterUID: string(cluster.UID), ReleaseVersion: "5.0.6",
+			ReleaseImage: cluster.Status.VersionResolution.ReleaseImage, ChannelGroup: "stable", TemplateReference: hcTestPin,
+		}}
+		tr := mock.New()
+		r, store := buildReconciler(t, cluster, nil, tr, nil)
+		store.version = dispatchVersion("5.0.6", true, "")
+		store.version.Spec.WIFConfigTemplateReference = &recreatedPin
+		store.template = recreatedTemplate
+		r.WithIAMDispatchEnforcement(true)
+
+		_, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+		require.NoError(t, err)
+		require.Empty(t, tr.ApplyCalls, "the first pass re-commits the receipt for the recreated pin before Apply")
+		captured := store.statusWriter.captured.(*privatev1.Cluster)
+		require.Equal(t, recreatedPin, captured.Status.IAMDispatch.Pending.TemplateReference, "an asserted recreated pin is dispatched with its own receipt")
+
+		persistCapturedStatus(t, store)
+		_, err = r.Reconcile(t.Context(), clusterReq(cluster.Name))
+		require.NoError(t, err)
+		require.Len(t, tr.ApplyCalls, 1)
+	})
 }

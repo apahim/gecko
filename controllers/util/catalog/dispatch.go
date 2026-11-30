@@ -74,10 +74,14 @@ func (i *DispatchIntent) Committed(state *privatev1.IAMDispatchState, objectUID,
 
 // CommittedPayload reports whether the dispatch state carries a committed
 // receipt for exactly this release payload and parentage, independent of the
-// catalog's pinned template. Catalog aging can remove the Version after a
-// receipt is committed; the receipt's own template reference was validated
-// when it was written, so the committed target keeps its delivery authority
-// while a fresh catalog read can no longer supply an intent to match.
+// catalog's pinned template. It is a fallback for an absent catalog intent
+// only: catalog aging can remove the Version after a receipt is committed, and
+// the receipt's own template reference was validated when it was written, so
+// the committed target keeps its delivery authority while a fresh catalog read
+// can no longer supply an intent to match. When the catalog does serve an
+// intent — including a recreated Version pinning a different template — the
+// full receipt match is required, so a new pin never inherits an old receipt's
+// authority.
 func CommittedPayload(state *privatev1.IAMDispatchState, objectUID, clusterUID, releaseVersion, releaseImage, channelGroup string) bool {
 	if state == nil {
 		return false
@@ -124,15 +128,30 @@ func ReleaseGroup(cluster *privatev1.Cluster) string {
 	return channelutil.DefaultChannelGroup
 }
 
-// NodePoolReleaseGroup returns the NodePool's effective channel group: the
-// group its release is resolved and validated against, which may differ from
-// the parent Cluster's. Both nodepool dispatch boundaries must evaluate this
-// same group so validation and the IAM gate never disagree on membership.
+// NodePoolReleaseGroup returns the NodePool's effective channel group from its
+// current spec: the desired group the scheduling boundary validates against,
+// which may differ from the parent Cluster's. Both nodepool dispatch boundaries
+// must evaluate this same group so validation and the IAM gate never disagree
+// on membership.
 func NodePoolReleaseGroup(np *privatev1.NodePool) string {
 	if np.Spec.Release.ChannelGroup != "" {
 		return np.Spec.Release.ChannelGroup
 	}
 	return channelutil.DefaultChannelGroup
+}
+
+// ResolvedReleaseGroup returns the channel group a resolved payload was
+// actually resolved against, preferring the recorded resolution over the
+// current spec group. The installer boundaries evaluate this group: a spec
+// group change that has not yet been re-resolved must not re-evaluate the same
+// payload under a group it was not resolved in, or record receipts against it.
+// The spec group is the fallback for resolutions recorded before the group was
+// stored.
+func ResolvedReleaseGroup(specGroup string, vr *privatev1.VersionResolutionResult) string {
+	if vr != nil && vr.ChannelGroup != "" {
+		return vr.ChannelGroup
+	}
+	return specGroup
 }
 
 // EvaluateDispatch reads the Version and its pinned WIFConfigTemplate fresh —
