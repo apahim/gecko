@@ -89,7 +89,8 @@ func TestCatalogRejectionAndRecoverySequence(t *testing.T) {
 	proceeding := getCluster()
 	require.Equal(t, "4.23.9", proceeding.Spec.Release.Version)
 	require.True(t, privatev1.ClusterUpgradeActive(proceeding))
-	require.Equal(t, "HostedClusterProgressing", meta.FindStatusCondition(proceeding.Status.Conditions, conditionProgressing).Reason)
+	require.Equal(t, "UpgradeAccepted", meta.FindStatusCondition(proceeding.Status.Conditions, conditionProgressing).Reason,
+		"catalog recovery precedes installer dispatch and HyperShift progress")
 
 	// Once dispatched, later catalog changes must not cancel or replace the
 	// rollout, and the pinned image must survive.

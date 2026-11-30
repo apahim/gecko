@@ -344,6 +344,45 @@ func TestClusterInstallationVersion_RequiresMatchingApproval(t *testing.T) {
 	}
 }
 
+func TestClusterValidateUpdate_AdoptedUpgradeRetainsLockUntilCompletion(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		reason     string
+		completed  bool
+		wantActive bool
+	}{
+		{name: "waiting for healthy completion", reason: "WaitingForCurrentUpgrade", wantActive: true},
+		{name: "completed", reason: "UpgradeCompleted", completed: true},
+		{name: "different blocking reason", reason: "PreparationFailed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			old := validClusterWithWindow()
+			old.Spec.Release = ClusterReleaseSpec{Version: "4.22.19", ChannelGroup: "stable"}
+			old.Status.HostedClusterResult = &HostedClusterResult{Version: "4.22.20", DesiredVersion: "4.22.20"}
+			old.Status.ControlPlaneUpgrade = &ControlPlaneUpgradeResult{TargetVersion: "4.22.20"}
+			old.Status.Conditions = []metav1.Condition{{Type: ControlPlaneUpgradeAccepted, Status: metav1.ConditionFalse, Reason: test.reason}}
+			if test.completed {
+				now := metav1.Now()
+				old.Status.ControlPlaneUpgrade.CompletedTime = &now
+			}
+			old.Generation++ // An unrelated generation change cannot release the lock.
+			if got := ClusterUpgradeActive(old); got != test.wantActive {
+				t.Fatalf("ClusterUpgradeActive() = %v, want %v", got, test.wantActive)
+			}
+			changed := old.DeepCopy()
+			changed.Spec.Release.Version = "4.22.20"
+			if err := changed.ValidateUpdate(t.Context(), old); (err != nil) != test.wantActive {
+				t.Fatalf("ValidateUpdate() = %v, want active lock %v", err, test.wantActive)
+			}
+			unchanged := old.DeepCopy()
+			unchanged.Labels = map[string]string{"team": "example"}
+			if err := unchanged.ValidateUpdate(t.Context(), old); err != nil {
+				t.Fatalf("unrelated metadata change must remain allowed: %v", err)
+			}
+		})
+	}
+}
+
 func TestClusterUpgradeSubmissionIsBoundToApproval(t *testing.T) {
 	cluster := &Cluster{Status: ClusterStatus{Conditions: []metav1.Condition{
 		{Type: ControlPlaneUpgradeAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 5},

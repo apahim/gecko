@@ -47,6 +47,41 @@ the unsubmitted platform-selected target cannot later be mistaken for manual int
 completion. Recovery after a dispatched, failed upgrade requires operational
 intervention; changing the desired release is not an implicit rollback.
 
+An unconfirmed transport delivery reports
+`ControlPlaneUpgradeSubmitted=Unknown` with reason `DispatchUnconfirmed` and
+retries the same approved target through the normal controller error backoff.
+There is no overall delivery retry deadline or attempt limit. A later transport
+error does not reset an already confirmed Submitted=True. Transport error details
+stay in controller logs; the public condition uses a fixed message.
+
+After dispatch starts, upgrade progress is Unknown until HostedCluster feedback
+names the approved target, rather than inferred from the previous release's
+conditions. An explicit `ClusterVersionReleaseAccepted=False` reports
+`ReleaseNotAccepted`; missing or Unknown acceptance feedback retains that failure.
+Matching affirmative acceptance clears the current error. Progress and health are
+evaluated independently: missing or Unknown `ClusterVersionProgressing` keeps
+upgrade progress Unknown, and missing or Unknown `HostedClusterDegraded` keeps
+upgrade degradation Unknown. Ingress-only feedback supplies neither signal.
+Reported HostedCluster degradation is visible without treating it as a terminal
+release rejection or stopping observation.
+
+Gecko-approved and adopted rollouts share the same completion check: matching
+versions, affirmative availability and no degradation, and
+`ClusterVersionProgressing=False`. An adopted rollout keeps
+`ControlPlaneUpgradeAccepted=False/WaitingForCurrentUpgrade`, which
+retains the release lock until the controller records healthy completion. Matching
+version strings alone cannot release it, including after a restart. Observation
+does not approve or rewrite the different release requested in spec.
+
+An adopted observation follows a valid newer HostedCluster desired version,
+including when polling misses an intermediate rollout. The newer target replaces
+the previous observation without marking the old target complete or carrying its
+failure forward. Missing, invalid, or older desired feedback retains the current
+target and waits for matching feedback. Adoption stays observation-only even when
+the target matches spec, so later external advances can still be followed.
+Upgrades approved by Gecko retain their exact approved target. Both paths require
+matching healthy feedback before completion.
+
 An unsubmitted automatic upgrade retains its approved target during catalog
 rejection and retries version resolution every five minutes. The upgrade
 controller rechecks health and maintenance while waiting. After 20 minutes it
@@ -61,6 +96,11 @@ rollout capacity. A denied gate retains normalized customer intent in spec and r
 implement a fleet-wide semaphore, quota, reservation, or release coordinator.
 A future gate must reserve capacity idempotently for the Cluster and target,
 including retries after an approval-write conflict.
+Once approved, delivery retries and error observation retain that same admission
+and do not call the gate again. A future reservation coordinator must retain the
+slot through uncertain delivery and post-dispatch failure, releasing it only
+after matching healthy completion or proven pre-dispatch cancellation. Reporting
+an error or exhausting a transport request's deadline does not release capacity.
 
 This API represents current desired configuration and conditions. It has no
 separate upgrade-request resource, operation queue, or attempt history.

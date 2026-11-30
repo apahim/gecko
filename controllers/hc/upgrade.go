@@ -110,7 +110,7 @@ func (r *Reconciler) applyResources(ctx context.Context, c *privatev1.Cluster, m
 
 	status, err := r.transport.Apply(ctx, managementCluster, groupKey, manifests)
 	if err != nil {
-		return nil, false, err
+		return nil, false, r.dispatchFailure(ctx, c, upgrading, err)
 	}
 	if err := r.acknowledgeDispatch(ctx, c, upgrading, submitted, evaluation); err != nil {
 		if apierrors.IsConflict(err) {
@@ -119,6 +119,25 @@ func (r *Reconciler) applyResources(ctx context.Context, c *privatev1.Cluster, m
 		return nil, false, fmt.Errorf("record dispatch acknowledgement: %w", err)
 	}
 	return status, iamGateRecorded, nil
+}
+
+// dispatchFailure preserves the uncertain submission boundary. Apply may have
+// written some or all desires before failing, so retry the same approved target
+// through controller-runtime's error backoff without an elapsed-time cutoff.
+func (r *Reconciler) dispatchFailure(ctx context.Context, c *privatev1.Cluster, upgrading bool, cause error) error {
+	submitted := meta.FindStatusCondition(c.Status.Conditions, privatev1.ControlPlaneUpgradeSubmitted)
+	if !upgrading || submitted == nil || submitted.Status == metav1.ConditionTrue {
+		return cause
+	}
+	if meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
+		Type: privatev1.ControlPlaneUpgradeSubmitted, Status: metav1.ConditionUnknown,
+		Reason: "DispatchUnconfirmed", Message: "Delivery of the approved release could not be confirmed; retrying the same target", ObservedGeneration: c.Generation,
+	}) {
+		if err := r.client.Status().Update(ctx, c); err != nil {
+			return fmt.Errorf("dispatch: %w; record dispatch uncertainty: %w", cause, err)
+		}
+	}
+	return cause
 }
 
 // persistDispatchBoundary durably records the submission marker, the IAM

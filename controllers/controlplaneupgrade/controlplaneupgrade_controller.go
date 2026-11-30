@@ -113,6 +113,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 		return r.observeUpgrade(ctx, &cluster)
 	}
+	if privatev1.ClusterUpgradeObservingExisting(&cluster) {
+		return r.observeExisting(ctx, &cluster, cluster.Status.ControlPlaneUpgrade.TargetVersion)
+	}
 	// Existing HyperShift rollouts are observed, never replaced by new intent.
 	if active, target := feedbackTarget(completed, desired); active {
 		return r.observeExisting(ctx, &cluster, target)
@@ -120,10 +123,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if degraded := meta.FindStatusCondition(cluster.Status.Conditions, conditionDegraded); degraded != nil && degraded.Status == metav1.ConditionTrue && degraded.ObservedGeneration == cluster.Generation && degraded.Reason == "PreparationFailed" {
 		return reconcile.Result{RequeueAfter: requeueStable}, nil
 	}
-	result := recordCompletion(cluster.Status.ControlPlaneUpgrade, completed)
-	if !equality.Semantic.DeepEqual(cluster.Status.ControlPlaneUpgrade, result) {
-		return r.writeStatus(ctx, &cluster, result, requeuePending,
-			newCondition(conditionProgressing, metav1.ConditionFalse, "UpgradeCompleted", "The control plane reached its target version"))
+	result := cluster.Status.ControlPlaneUpgrade
+	if result != nil && result.CompletedTime == nil && result.TargetVersion == completed {
+		return r.observeExisting(ctx, &cluster, result.TargetVersion)
 	}
 	if privatev1.IsMinorRelease(cluster.Spec.Release.Version) {
 		return r.normalizeMinor(ctx, &cluster)

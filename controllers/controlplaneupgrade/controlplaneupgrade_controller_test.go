@@ -395,6 +395,7 @@ func TestReconcile_ActiveUpgrade_ObservesProgress(t *testing.T) {
 	cluster := readyCluster("4.15.1", nil)
 	cluster.Status.HostedClusterResult.Version = "4.15.0" // completed
 	cluster.Status.HostedClusterResult.DesiredVersion = "4.15.1"
+	meta.SetStatusCondition(&cluster.Status.HostedClusterResult.ObservedConditions, metav1.Condition{Type: "ClusterVersionProgressing", Status: metav1.ConditionTrue})
 	cluster.Spec.Release.Version = "4.15.1"
 
 	r, storeClient := buildReconciler(t, cluster)
@@ -792,6 +793,7 @@ func TestReconcile_ActiveUpgrade_DegradationRemainsProgressing(t *testing.T) {
 	cluster.Status.HostedClusterResult.Version = "4.15.0" // completed
 	cluster.Status.HostedClusterResult.DesiredVersion = "4.15.1"
 	cluster.Status.HostedClusterResult.ObservedConditions = []metav1.Condition{
+		{Type: "ClusterVersionProgressing", Status: metav1.ConditionTrue},
 		{
 			Type: "HostedClusterDegraded", Status: metav1.ConditionTrue, Reason: "SomeComponentDegraded", Message: "kube-apiserver degraded",
 			LastTransitionTime: metav1.NewTime(time.Now().Add(-10 * time.Minute)),
@@ -810,7 +812,8 @@ func TestReconcile_ActiveUpgrade_DegradationRemainsProgressing(t *testing.T) {
 	captured := storeClient.statusWriter.captured.(*privatev1.Cluster)
 	require.Equal(t, metav1.ConditionTrue, meta.FindStatusCondition(captured.Status.Conditions, conditionProgressing).Status,
 		"rollout degradation must not be treated as terminal failure")
-	require.Equal(t, metav1.ConditionFalse, meta.FindStatusCondition(captured.Status.Conditions, conditionDegraded).Status)
+	require.Equal(t, metav1.ConditionTrue, meta.FindStatusCondition(captured.Status.Conditions, conditionDegraded).Status)
+	require.Empty(t, captured.Status.ControlPlaneUpgrade.FailureReason, "health degradation is not a terminal release rejection")
 }
 
 func TestReconcile_SpecAheadOfFeedback_DoesNotReselect(t *testing.T) {
@@ -833,6 +836,7 @@ func TestReconcile_SpecAheadOfFeedback_DoesNotReselect(t *testing.T) {
 
 func TestReconcile_RecordsCompletion(t *testing.T) {
 	cluster := readyCluster("4.15.1", []string{"4.15.1"}) // no newer candidate
+	meta.SetStatusCondition(&cluster.Status.HostedClusterResult.ObservedConditions, metav1.Condition{Type: "ClusterVersionProgressing", Status: metav1.ConditionFalse})
 	cluster.Status.ControlPlaneUpgrade = &privatev1.ControlPlaneUpgradeResult{
 		TargetVersion: "4.15.1",
 		TargetSource:  "automatic",
@@ -963,11 +967,387 @@ func TestReconcile_InlineApprovedTargetSurvivesRestartAndCompletion(t *testing.T
 	require.Equal(t, "4.22.20", store.cluster.Spec.Release.Version)
 	store.cluster.Status.HostedClusterResult.Version = "4.22.20"
 	store.cluster.Status.HostedClusterResult.DesiredVersion = "4.22.20"
+	meta.SetStatusCondition(&store.cluster.Status.HostedClusterResult.ObservedConditions, metav1.Condition{
+		Type: "ClusterVersionProgressing", Status: metav1.ConditionFalse,
+	})
 	_, err = r.Reconcile(t.Context(), clusterReq(cluster.Name))
 	require.NoError(t, err)
 	require.False(t, privatev1.ClusterUpgradeActive(store.cluster))
 	require.NotNil(t, store.cluster.Status.ControlPlaneUpgrade.CompletedTime)
 	require.Equal(t, "4.22.20", store.cluster.Spec.Release.Version)
+}
+
+func TestReconcile_DispatchUnconfirmedKeepsAdmissionAcrossRetries(t *testing.T) {
+	for _, source := range []string{privatev1.TargetSourceAutomatic, privatev1.TargetSourceCustomer} {
+		t.Run(source, func(t *testing.T) {
+			cluster := readyCluster("4.22.19", []string{"4.22.20"})
+			if source == privatev1.TargetSourceCustomer {
+				cluster.Spec.Release.Version = "4.22.20"
+			}
+			r, store := buildReconciler(t, cluster)
+			store.persistUpdates = true
+			admissions := 0
+			gate := func(context.Context, *privatev1.Cluster, string) (bool, error) {
+				admissions++
+				return admissions == 1, nil
+			}
+			r.WithAdmissionGate(gate)
+			_, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+			require.NoError(t, err)
+			if source == privatev1.TargetSourceAutomatic {
+				_, err = r.Reconcile(t.Context(), clusterReq(cluster.Name))
+				require.NoError(t, err)
+			}
+			requested := store.cluster.Status.ControlPlaneUpgrade.DeepCopy()
+			meta.SetStatusCondition(&store.cluster.Status.Conditions, metav1.Condition{
+				Type: privatev1.ControlPlaneUpgradeSubmitted, Status: metav1.ConditionUnknown,
+				Reason: "DispatchUnconfirmed", ObservedGeneration: store.cluster.Generation,
+			})
+			// Old feedback must not label the selected target as rejected.
+			meta.SetStatusCondition(&store.cluster.Status.HostedClusterResult.ObservedConditions, metav1.Condition{
+				Type: "ClusterVersionReleaseAccepted", Status: metav1.ConditionFalse, Reason: "OldReleaseRejected",
+			})
+			for range 3 {
+				r = NewReconciler(store, testLogger(t)).WithAdmissionGate(gate)
+				r.now = func() time.Time { return requested.RequestedTime.Add(30 * 24 * time.Hour) }
+				result, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+				require.NoError(t, err)
+				require.Positive(t, result.RequeueAfter)
+				require.True(t, privatev1.ClusterUpgradeActive(store.cluster))
+				require.Equal(t, "4.22.20", store.cluster.Spec.Release.Version)
+				require.Equal(t, requested, store.cluster.Status.ControlPlaneUpgrade)
+				progressing := meta.FindStatusCondition(store.cluster.Status.Conditions, conditionProgressing)
+				require.Equal(t, metav1.ConditionUnknown, progressing.Status)
+				require.Equal(t, "DispatchUnconfirmed", progressing.Reason)
+			}
+			require.Equal(t, 1, admissions, "the approved attempt must not ask for another capacity reservation")
+		})
+	}
+}
+
+func TestReconcile_ReleaseRejectionRecoveryRequiresMatchingFeedback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		accepted  metav1.ConditionStatus
+		oldTarget bool
+		partial   bool
+		progress  metav1.ConditionStatus
+		failure   string
+		degraded  metav1.ConditionStatus
+	}{
+		{name: "still rejected", accepted: metav1.ConditionFalse, progress: metav1.ConditionFalse, failure: "ReleaseNotAccepted", degraded: metav1.ConditionTrue},
+		{name: "unknown acceptance", accepted: metav1.ConditionUnknown, progress: metav1.ConditionUnknown, failure: "ReleaseNotAccepted", degraded: metav1.ConditionTrue},
+		{name: "missing acceptance", progress: metav1.ConditionUnknown, failure: "ReleaseNotAccepted", degraded: metav1.ConditionTrue},
+		{name: "different target", accepted: metav1.ConditionTrue, oldTarget: true, progress: metav1.ConditionUnknown, failure: "ReleaseNotAccepted", degraded: metav1.ConditionTrue},
+		{name: "recovered", accepted: metav1.ConditionTrue, progress: metav1.ConditionTrue, degraded: metav1.ConditionFalse},
+		{name: "accepted with partial feedback", accepted: metav1.ConditionTrue, partial: true, progress: metav1.ConditionUnknown, degraded: metav1.ConditionUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := readyCluster("4.22.19", nil)
+			cluster.Spec.Release.Version = "4.22.20"
+			cluster.Status.HostedClusterResult.DesiredVersion = "4.22.20"
+			if tc.oldTarget {
+				cluster.Status.HostedClusterResult.DesiredVersion = "4.22.19"
+			}
+			meta.SetStatusCondition(&cluster.Status.HostedClusterResult.ObservedConditions, metav1.Condition{Type: "ClusterVersionProgressing", Status: metav1.ConditionTrue})
+			if tc.partial {
+				cluster.Status.HostedClusterResult.ObservedConditions = []metav1.Condition{{Type: "IngressCredentialsFound", Status: metav1.ConditionTrue}}
+			}
+			if tc.accepted != "" {
+				meta.SetStatusCondition(&cluster.Status.HostedClusterResult.ObservedConditions, metav1.Condition{
+					Type: "ClusterVersionReleaseAccepted", Status: tc.accepted, Message: "release rejected",
+				})
+			}
+			cluster.Status.ControlPlaneUpgrade = &privatev1.ControlPlaneUpgradeResult{
+				TargetVersion: "4.22.20", TargetSource: privatev1.TargetSourceCustomer,
+				FailureReason: "ReleaseNotAccepted", FailureMessage: "release rejected",
+			}
+			meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{Type: privatev1.ControlPlaneUpgradeAccepted, Status: metav1.ConditionTrue})
+			meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{Type: privatev1.ControlPlaneUpgradeSubmitted, Status: metav1.ConditionTrue})
+			meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{Type: conditionDegraded, Status: metav1.ConditionTrue, Reason: "ReleaseNotAccepted", Message: "release rejected"})
+			r, store := buildReconciler(t, cluster)
+			store.persistUpdates = true
+			_, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+			require.NoError(t, err)
+			require.True(t, privatev1.ClusterUpgradeActive(store.cluster))
+			require.Equal(t, tc.progress, meta.FindStatusCondition(store.cluster.Status.Conditions, conditionProgressing).Status)
+			require.Equal(t, tc.degraded, meta.FindStatusCondition(store.cluster.Status.Conditions, conditionDegraded).Status)
+			require.Equal(t, tc.failure, store.cluster.Status.ControlPlaneUpgrade.FailureReason)
+			if tc.failure == "" {
+				require.Empty(t, store.cluster.Status.ControlPlaneUpgrade.FailureMessage)
+			} else {
+				require.Equal(t, "release rejected", store.cluster.Status.ControlPlaneUpgrade.FailureMessage)
+			}
+			store.statusWriter.called = false
+			_, err = r.Reconcile(t.Context(), clusterReq(cluster.Name))
+			require.NoError(t, err)
+			require.False(t, store.statusWriter.called, "unchanged feedback must not cause repeated status writes")
+		})
+	}
+}
+
+func TestReconcile_CompletionRequiresAffirmativeProgressFeedback(t *testing.T) {
+	for _, status := range []metav1.ConditionStatus{"", metav1.ConditionUnknown, metav1.ConditionTrue, metav1.ConditionFalse} {
+		name := string(status)
+		if name == "" {
+			name = "missing"
+		}
+		t.Run(name, func(t *testing.T) {
+			cluster := readyCluster("4.22.20", nil)
+			cluster.Status.ControlPlaneUpgrade = &privatev1.ControlPlaneUpgradeResult{TargetVersion: "4.22.20", TargetSource: privatev1.TargetSourceCustomer}
+			meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{Type: privatev1.ControlPlaneUpgradeAccepted, Status: metav1.ConditionTrue})
+			meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{Type: privatev1.ControlPlaneUpgradeSubmitted, Status: metav1.ConditionTrue})
+			if status != "" {
+				meta.SetStatusCondition(&cluster.Status.HostedClusterResult.ObservedConditions, metav1.Condition{Type: "ClusterVersionProgressing", Status: status})
+			}
+			r, store := buildReconciler(t, cluster)
+			store.persistUpdates = true
+			_, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+			require.NoError(t, err)
+			require.Equal(t, status != metav1.ConditionFalse, privatev1.ClusterUpgradeActive(store.cluster))
+			require.Equal(t, status == metav1.ConditionFalse, store.cluster.Status.ControlPlaneUpgrade.CompletedTime != nil)
+		})
+	}
+}
+
+func TestReconcile_ExistingUpgradeRetainsFailureUntilAcceptanceRecovers(t *testing.T) {
+	cluster := readyCluster("4.22.19", nil)
+	cluster.Status.HostedClusterResult.DesiredVersion = "4.22.20"
+	cluster.Status.ControlPlaneUpgrade = &privatev1.ControlPlaneUpgradeResult{
+		TargetVersion: "4.22.20", TargetSource: privatev1.TargetSourceAutomatic,
+		FailureReason: "ReleaseNotAccepted", FailureMessage: "release rejected",
+	}
+	// Different spec keeps this on the existing-rollout observation path.
+	r, store := buildReconciler(t, cluster)
+	store.persistUpdates = true
+	for range 2 {
+		_, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+		require.NoError(t, err)
+		require.True(t, privatev1.ClusterUpgradeActive(store.cluster))
+		require.Equal(t, "ReleaseNotAccepted", store.cluster.Status.ControlPlaneUpgrade.FailureReason)
+		require.Equal(t, metav1.ConditionUnknown, meta.FindStatusCondition(store.cluster.Status.Conditions, conditionProgressing).Status)
+	}
+	meta.SetStatusCondition(&store.cluster.Status.HostedClusterResult.ObservedConditions, metav1.Condition{
+		Type: "ClusterVersionReleaseAccepted", Status: metav1.ConditionTrue,
+	})
+	_, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+	require.NoError(t, err)
+	require.Empty(t, store.cluster.Status.ControlPlaneUpgrade.FailureReason)
+	require.Empty(t, store.cluster.Status.ControlPlaneUpgrade.FailureMessage)
+	require.True(t, meta.IsStatusConditionFalse(store.cluster.Status.Conditions, conditionDegraded))
+	require.True(t, privatev1.ClusterUpgradeActive(store.cluster))
+}
+
+func TestReconcile_DispatchedUpgradeWaitsForMissingFeedback(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		observed              []metav1.Condition
+		progressing, degraded metav1.ConditionStatus
+	}{
+		{name: "empty", progressing: metav1.ConditionUnknown, degraded: metav1.ConditionUnknown},
+		{name: "ingress only", observed: []metav1.Condition{{Type: "IngressCredentialsFound", Status: metav1.ConditionTrue}}, progressing: metav1.ConditionUnknown, degraded: metav1.ConditionUnknown},
+		{name: "progress only", observed: []metav1.Condition{{Type: "ClusterVersionProgressing", Status: metav1.ConditionTrue}}, progressing: metav1.ConditionTrue, degraded: metav1.ConditionUnknown},
+		{name: "health only", observed: []metav1.Condition{{Type: "HostedClusterDegraded", Status: metav1.ConditionFalse}}, progressing: metav1.ConditionUnknown, degraded: metav1.ConditionFalse},
+		{name: "unknown progress", observed: []metav1.Condition{{Type: "ClusterVersionProgressing", Status: metav1.ConditionUnknown}, {Type: "HostedClusterDegraded", Status: metav1.ConditionFalse}}, progressing: metav1.ConditionUnknown, degraded: metav1.ConditionFalse},
+		{name: "unknown health", observed: []metav1.Condition{{Type: "ClusterVersionProgressing", Status: metav1.ConditionTrue}, {Type: "HostedClusterDegraded", Status: metav1.ConditionUnknown}}, progressing: metav1.ConditionTrue, degraded: metav1.ConditionUnknown},
+		{name: "known progress and health", observed: []metav1.Condition{{Type: "ClusterVersionProgressing", Status: metav1.ConditionTrue}, {Type: "HostedClusterDegraded", Status: metav1.ConditionFalse}}, progressing: metav1.ConditionTrue, degraded: metav1.ConditionFalse},
+		{name: "not progressing", observed: []metav1.Condition{{Type: "ClusterVersionProgressing", Status: metav1.ConditionFalse}, {Type: "HostedClusterDegraded", Status: metav1.ConditionFalse}}, progressing: metav1.ConditionFalse, degraded: metav1.ConditionFalse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := readyCluster("4.22.19", nil)
+			cluster.Spec.Release.Version = "4.22.20"
+			cluster.Status.HostedClusterResult.DesiredVersion = "4.22.20"
+			cluster.Status.HostedClusterResult.ObservedConditions = tc.observed
+			cluster.Status.ControlPlaneUpgrade = &privatev1.ControlPlaneUpgradeResult{TargetVersion: "4.22.20"}
+			meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{Type: privatev1.ControlPlaneUpgradeAccepted, Status: metav1.ConditionTrue})
+			meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{Type: privatev1.ControlPlaneUpgradeSubmitted, Status: metav1.ConditionTrue})
+			r, store := buildReconciler(t, cluster)
+			store.persistUpdates = true
+			_, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+			require.NoError(t, err)
+			require.True(t, privatev1.ClusterUpgradeActive(store.cluster))
+			require.Nil(t, store.cluster.Status.ControlPlaneUpgrade.CompletedTime)
+			require.Equal(t, tc.progressing, meta.FindStatusCondition(store.cluster.Status.Conditions, conditionProgressing).Status)
+			require.Equal(t, tc.degraded, meta.FindStatusCondition(store.cluster.Status.Conditions, conditionDegraded).Status)
+		})
+	}
+}
+
+func TestReconcile_AdoptedUpgradeRequiresHealthyCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name, desired                string
+		progress, health, available  metav1.ConditionStatus
+		rejected, mismatchedFeedback bool
+	}{
+		{name: "missing progress", health: metav1.ConditionFalse, available: metav1.ConditionTrue},
+		{name: "unknown progress", progress: metav1.ConditionUnknown, health: metav1.ConditionFalse, available: metav1.ConditionTrue},
+		{name: "still progressing", progress: metav1.ConditionTrue, health: metav1.ConditionFalse, available: metav1.ConditionTrue},
+		{name: "ingress only", available: metav1.ConditionTrue},
+		{name: "unknown health", progress: metav1.ConditionFalse, health: metav1.ConditionUnknown, available: metav1.ConditionTrue},
+		{name: "degraded", progress: metav1.ConditionFalse, health: metav1.ConditionTrue, available: metav1.ConditionTrue},
+		{name: "unavailable", progress: metav1.ConditionFalse, health: metav1.ConditionFalse, available: metav1.ConditionFalse},
+		{name: "unknown availability", progress: metav1.ConditionFalse, health: metav1.ConditionFalse, available: metav1.ConditionUnknown},
+		{name: "missing availability", progress: metav1.ConditionFalse, health: metav1.ConditionFalse},
+		{name: "release rejected", progress: metav1.ConditionFalse, health: metav1.ConditionFalse, available: metav1.ConditionTrue, rejected: true},
+		{name: "different target", desired: "4.22.19", progress: metav1.ConditionFalse, health: metav1.ConditionFalse, available: metav1.ConditionTrue, mismatchedFeedback: true},
+		{name: "missing desired", progress: metav1.ConditionFalse, health: metav1.ConditionFalse, available: metav1.ConditionTrue, mismatchedFeedback: true},
+		{name: "invalid desired", desired: "invalid", progress: metav1.ConditionFalse, health: metav1.ConditionFalse, available: metav1.ConditionTrue, mismatchedFeedback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := readyCluster("4.22.19", []string{"4.22.21"})
+			cluster.Spec.Release.Version = "4.22.21"
+			cluster.Status.HostedClusterResult.DesiredVersion = "4.22.20"
+			meta.SetStatusCondition(&cluster.Status.HostedClusterResult.ObservedConditions, metav1.Condition{Type: "ClusterVersionProgressing", Status: metav1.ConditionTrue})
+			r, store := buildReconciler(t, cluster)
+			store.persistUpdates = true
+			admissions := 0
+			gate := func(context.Context, *privatev1.Cluster, string) (bool, error) {
+				admissions++
+				return false, nil
+			}
+			r.WithAdmissionGate(gate)
+			_, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+			require.NoError(t, err)
+			require.True(t, privatev1.ClusterUpgradeActive(store.cluster))
+			require.True(t, meta.IsStatusConditionFalse(store.cluster.Status.Conditions, privatev1.ControlPlaneUpgradeAccepted))
+
+			// Matching version strings alone must not finish an adopted rollout.
+			hc := store.cluster.Status.HostedClusterResult
+			hc.Version = "4.22.20"
+			hc.ObservedConditions = []metav1.Condition{{Type: "IngressCredentialsFound", Status: metav1.ConditionTrue}}
+			if tc.progress != "" {
+				meta.SetStatusCondition(&hc.ObservedConditions, metav1.Condition{Type: "ClusterVersionProgressing", Status: tc.progress})
+			}
+			if tc.health != "" {
+				meta.SetStatusCondition(&hc.ObservedConditions, metav1.Condition{Type: "HostedClusterDegraded", Status: tc.health})
+			}
+			if tc.rejected {
+				meta.SetStatusCondition(&hc.ObservedConditions, metav1.Condition{Type: "ClusterVersionReleaseAccepted", Status: metav1.ConditionFalse})
+			}
+			meta.RemoveStatusCondition(&store.cluster.Status.Conditions, "HostedClusterAvailable")
+			if tc.available != "" {
+				meta.SetStatusCondition(&store.cluster.Status.Conditions, metav1.Condition{Type: "HostedClusterAvailable", Status: tc.available})
+			}
+			if tc.mismatchedFeedback {
+				hc.DesiredVersion = tc.desired
+			}
+			for range 2 {
+				r = NewReconciler(store, testLogger(t)).WithAdmissionGate(gate)
+				_, err = r.Reconcile(t.Context(), clusterReq(cluster.Name))
+				require.NoError(t, err)
+				require.Nil(t, store.cluster.Status.ControlPlaneUpgrade.CompletedTime)
+				require.True(t, privatev1.ClusterUpgradeActive(store.cluster))
+				require.Equal(t, "4.22.20", store.cluster.Status.ControlPlaneUpgrade.TargetVersion)
+				require.Equal(t, "4.22.21", store.cluster.Spec.Release.Version)
+				require.Zero(t, admissions, "new intent must wait for the adopted rollout to finish")
+			}
+
+			hc = store.cluster.Status.HostedClusterResult
+			hc.DesiredVersion = "4.22.20"
+			hc.ObservedConditions = []metav1.Condition{
+				{Type: "ClusterVersionProgressing", Status: metav1.ConditionFalse},
+				{Type: "HostedClusterDegraded", Status: metav1.ConditionFalse},
+				{Type: "ClusterVersionReleaseAccepted", Status: metav1.ConditionTrue},
+			}
+			meta.SetStatusCondition(&store.cluster.Status.Conditions, metav1.Condition{Type: "HostedClusterAvailable", Status: metav1.ConditionTrue})
+			_, err = r.Reconcile(t.Context(), clusterReq(cluster.Name))
+			require.NoError(t, err)
+			require.NotNil(t, store.cluster.Status.ControlPlaneUpgrade.CompletedTime)
+			require.False(t, privatev1.ClusterUpgradeActive(store.cluster))
+			require.Zero(t, admissions)
+			require.False(t, store.updateCalled, "observing an existing rollout must not rewrite desired release")
+		})
+	}
+}
+
+func TestReconcile_AdoptedUpgradeFollowsAdvancingDesiredVersion(t *testing.T) {
+	for _, spec := range []string{"4.22.19", "4.22.20", "4.22.21", "4.22.23"} {
+		t.Run(spec, func(t *testing.T) {
+			cluster := readyCluster("4.22.19", []string{"4.22.23"})
+			cluster.Spec.Release.Version = spec
+			cluster.Status.HostedClusterResult.DesiredVersion = "4.22.20"
+			meta.SetStatusCondition(&cluster.Status.HostedClusterResult.ObservedConditions, metav1.Condition{Type: "ClusterVersionProgressing", Status: metav1.ConditionTrue})
+			r, store := buildReconciler(t, cluster)
+			store.persistUpdates = true
+			admissions := 0
+			gate := func(context.Context, *privatev1.Cluster, string) (bool, error) {
+				admissions++
+				return false, nil
+			}
+			r.WithAdmissionGate(gate)
+			_, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+			require.NoError(t, err)
+			require.Equal(t, "4.22.20", store.cluster.Status.ControlPlaneUpgrade.TargetVersion)
+			require.True(t, privatev1.ClusterUpgradeObservingExisting(store.cluster), "adoption must not approve a release, even when it matches spec")
+
+			// The previous target finishes in HyperShift, but newer desired
+			// feedback arrives before Gecko records its healthy completion.
+			hc := store.cluster.Status.HostedClusterResult
+			hc.Version, hc.DesiredVersion = "4.22.20", "4.22.21"
+			store.cluster.Status.ControlPlaneUpgrade.FailureReason = "ReleaseNotAccepted"
+			store.cluster.Status.ControlPlaneUpgrade.FailureMessage = "the previous target was rejected"
+			for range 2 {
+				r = NewReconciler(store, testLogger(t)).WithAdmissionGate(gate)
+				_, err = r.Reconcile(t.Context(), clusterReq(cluster.Name))
+				require.NoError(t, err)
+				require.Equal(t, "4.22.21", store.cluster.Status.ControlPlaneUpgrade.TargetVersion)
+				require.Empty(t, store.cluster.Status.ControlPlaneUpgrade.FailureReason, "a superseded target's failure must not follow the new target")
+				require.Nil(t, store.cluster.Status.ControlPlaneUpgrade.CompletedTime)
+				require.True(t, privatev1.ClusterUpgradeObservingExisting(store.cluster))
+				require.True(t, privatev1.ClusterUpgradeActive(store.cluster))
+				require.True(t, meta.IsStatusConditionTrue(store.cluster.Status.Conditions, conditionProgressing))
+				require.Equal(t, spec, store.cluster.Spec.Release.Version)
+				require.Zero(t, admissions)
+			}
+
+			// Polling may miss an entire intermediate rollout. Adopt and
+			// complete the newer target when matching healthy feedback arrives.
+			hc = store.cluster.Status.HostedClusterResult
+			hc.Version, hc.DesiredVersion = "4.22.22", "4.22.22"
+			meta.SetStatusCondition(&hc.ObservedConditions, metav1.Condition{Type: "ClusterVersionProgressing", Status: metav1.ConditionFalse})
+			r = NewReconciler(store, testLogger(t)).WithAdmissionGate(gate)
+			_, err = r.Reconcile(t.Context(), clusterReq(cluster.Name))
+			require.NoError(t, err)
+			require.Equal(t, "4.22.22", store.cluster.Status.ControlPlaneUpgrade.TargetVersion)
+			require.NotNil(t, store.cluster.Status.ControlPlaneUpgrade.CompletedTime)
+			require.False(t, privatev1.ClusterUpgradeActive(store.cluster))
+			require.Equal(t, "UpgradeCompleted", meta.FindStatusCondition(store.cluster.Status.Conditions, conditionProgressing).Reason)
+			require.Equal(t, spec, store.cluster.Spec.Release.Version)
+			require.False(t, store.updateCalled)
+			require.Zero(t, admissions)
+		})
+	}
+}
+
+func TestReconcile_ApprovedUpgradeDoesNotFollowDifferentDesiredVersion(t *testing.T) {
+	cluster := readyCluster("4.22.19", []string{"4.22.20"})
+	cluster.Spec.Release.Version = "4.22.20"
+	r, store := buildReconciler(t, cluster)
+	store.persistUpdates = true
+	_, err := r.Reconcile(t.Context(), clusterReq(cluster.Name))
+	require.NoError(t, err)
+	require.True(t, privatev1.ClusterReleaseApproved(store.cluster))
+	meta.SetStatusCondition(&store.cluster.Status.Conditions, metav1.Condition{
+		Type: privatev1.ControlPlaneUpgradeSubmitted, Status: metav1.ConditionTrue, ObservedGeneration: store.cluster.Generation,
+	})
+	hc := store.cluster.Status.HostedClusterResult
+	hc.Version, hc.DesiredVersion = "4.22.20", "4.22.21"
+	meta.SetStatusCondition(&hc.ObservedConditions, metav1.Condition{Type: "ClusterVersionProgressing", Status: metav1.ConditionTrue})
+	r = NewReconciler(store, testLogger(t))
+	_, err = r.Reconcile(t.Context(), clusterReq(cluster.Name))
+	require.NoError(t, err)
+	require.Equal(t, "4.22.20", store.cluster.Status.ControlPlaneUpgrade.TargetVersion)
+	require.Nil(t, store.cluster.Status.ControlPlaneUpgrade.CompletedTime)
+	require.True(t, privatev1.ClusterUpgradeActive(store.cluster))
+	require.True(t, meta.IsStatusConditionPresentAndEqual(store.cluster.Status.Conditions, conditionProgressing, metav1.ConditionUnknown))
+
+	hc = store.cluster.Status.HostedClusterResult
+	hc.DesiredVersion = "4.22.20"
+	meta.SetStatusCondition(&hc.ObservedConditions, metav1.Condition{Type: "ClusterVersionProgressing", Status: metav1.ConditionFalse})
+	_, err = r.Reconcile(t.Context(), clusterReq(cluster.Name))
+	require.NoError(t, err)
+	require.NotNil(t, store.cluster.Status.ControlPlaneUpgrade.CompletedTime)
+	require.False(t, privatev1.ClusterUpgradeActive(store.cluster))
 }
 
 func TestReconcile_InlineFailureLockDependsOnDispatchBoundary(t *testing.T) {
@@ -1101,6 +1481,7 @@ func TestReconcile_ExistingRolloutDoesNotConsumeDifferentPendingIntent(t *testin
 	require.False(t, meta.IsStatusConditionTrue(store.cluster.Status.Conditions, privatev1.ControlPlaneUpgradeAccepted), "observing another rollout must not approve different intent")
 	store.cluster.Status.HostedClusterResult.Version = "4.23.9"
 	store.cluster.Status.HostedClusterResult.AvailableUpdates = []string{"4.24.2"}
+	meta.SetStatusCondition(&store.cluster.Status.HostedClusterResult.ObservedConditions, metav1.Condition{Type: "ClusterVersionProgressing", Status: metav1.ConditionFalse})
 	_, err = r.Reconcile(t.Context(), clusterReq(cluster.Name)) // Persist completion.
 	require.NoError(t, err)
 	_, err = r.Reconcile(t.Context(), clusterReq(cluster.Name)) // Normalize pending intent.
