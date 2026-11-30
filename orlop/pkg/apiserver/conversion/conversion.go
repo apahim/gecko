@@ -45,6 +45,7 @@ var publicConditionTypes = map[string]sets.Set[string]{
 	"Version": sets.New[string]("Available"),
 	"Cluster": sets.New[string](
 		"HostedClusterAvailable",
+		"IngressReady",
 		"ControlPlaneUpgradeAvailable",
 		"ControlPlaneUpgradeProgressing",
 		"ControlPlaneUpgradeDegraded",
