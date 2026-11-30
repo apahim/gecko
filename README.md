@@ -49,7 +49,11 @@ Tags resolve through the public Go module proxy within minutes.
 Publish dependencies before dependents, and bump requires in between:
 
 1. Tag the dependency first (for example `orlop/vX.Y.Z`) and wait for it to
-   resolve: `go list -m github.com/openshift-online/gecko/orlop@vX.Y.Z`.
+   resolve. Run the check from a directory outside this repository, with the
+   public proxy selected:
+   `GOPROXY=https://proxy.golang.org go list -m github.com/openshift-online/gecko/orlop@vX.Y.Z`
+   (inside the repository, the directory `replace` directives can make the
+   query report a version as resolved when the proxy cannot serve it).
 2. Merge a small change updating each dependent module's `go.mod` `require`
    to the published version (`go get github.com/openshift-online/gecko/orlop@vX.Y.Z`
    from inside the dependent module). `go mod tidy` does not track the latest
@@ -57,8 +61,16 @@ Publish dependencies before dependents, and bump requires in between:
    sibling version resolves that older version for consumers — which fails to
    compile if the dependent uses newer sibling APIs. In-tree builds cannot
    detect the staleness because the directory `replace` directives mask it.
-3. Tag the dependent (for example `platform-api/vX.Y.Z`) at the commit merged
-   in step 2, once every sibling version it requires is resolvable.
+3. Verify the dependent builds against its recorded sibling versions: copy the
+   dependent module out of the repository, drop its directory `replace`
+   directives (`go mod edit -dropreplace=github.com/openshift-online/gecko/orlop`),
+   and run `go mod tidy && go test ./...` on the copy. The copy resolves only
+   the versions recorded in its `go.mod` — the consumer's view. A failure here
+   means the recorded sibling version is stale or broken: fix step 2 before
+   tagging. (A version can resolve in step 1 and still be too old; resolution
+   and correctness are different checks.)
+4. Tag the dependent (for example `platform-api/vX.Y.Z`) at the commit merged
+   in step 2.
 
 The directory `replace` directives make step 2 look optional — in-tree builds
 work either way — but it is required for consumers, who ignore the replaces.
