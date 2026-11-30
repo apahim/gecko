@@ -2,7 +2,7 @@ package hc
 
 // This file holds the ingress-specific logic of the hc-controller: the
 // sub-conditions derived from HyperShift feedback and Gecko's own staging
-// state, and the public IngressReady aggregate over them. Everything here is
+// state, and the public DefaultIngressReady aggregate over them. Everything here is
 // gated on the cluster spec enabling the Ingress capability (see
 // ingressSpecEnabled); clusters without an ingress service account never see
 // any of these conditions.
@@ -33,7 +33,7 @@ func ingressSpecEnabled(cluster *privatev1.Cluster) bool {
 // applyIngressConditions writes the Gecko-owned ingress conditions: the
 // HyperShift-observed credentials and default-certificate sync, the
 // cert-manager certificate readiness, the locally-owned reference marker, and
-// the public IngressReady aggregate over all of them.
+// the public DefaultIngressReady aggregate over all of them.
 func applyIngressConditions(cluster *privatev1.Cluster, mwStatus *transport.Status, enableIngress bool, ingressCredentials, ingressDefaultCert *metav1.Condition,
 	ingressCertRequested, ingressCertApplied, hasHCFeedback bool, clusterNS string, gen int64) bool {
 	changed := false
@@ -96,12 +96,12 @@ func applyIngressConditions(cluster *privatev1.Cluster, mwStatus *transport.Stat
 	if enableIngress {
 		// Computed last, from the sub-conditions as just written (or reset)
 		// above, so the aggregate can never diverge from them.
-		changed = applyIngressReadyCondition(cluster, gen) || changed
+		changed = applyDefaultIngressReadyCondition(cluster, gen) || changed
 	}
 	return changed
 }
 
-// ingressReadyInput is one sub-condition aggregated into IngressReady.
+// ingressReadyInput is one sub-condition aggregated into DefaultIngressReady.
 type ingressReadyInput struct {
 	// condition is the observed sub-condition; nil when it has not been
 	// reported, which counts as Unknown, never as a pass.
@@ -111,14 +111,14 @@ type ingressReadyInput struct {
 	subject string
 }
 
-// applyIngressReadyCondition writes the public IngressReady condition. It is
+// applyDefaultIngressReadyCondition writes the public DefaultIngressReady condition. It is
 // only written for clusters that enable Ingress, and aggregates the sub-
 // conditions rather than reporting any single one, so customers can answer
 // "is ingress usable" without the private conditions.
-func applyIngressReadyCondition(cluster *privatev1.Cluster, gen int64) bool {
+func applyDefaultIngressReadyCondition(cluster *privatev1.Cluster, gen int64) bool {
 	status, reason, message := ingressReadyAggregate(ingressReadyInputs(cluster))
 	return meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-		Type:               "IngressReady",
+		Type:               "DefaultIngressReady",
 		Status:             status,
 		Reason:             reason,
 		Message:            message,
@@ -126,7 +126,7 @@ func applyIngressReadyCondition(cluster *privatev1.Cluster, gen int64) bool {
 	})
 }
 
-// ingressReadyInputs collects the sub-conditions aggregated into IngressReady,
+// ingressReadyInputs collects the sub-conditions aggregated into DefaultIngressReady,
 // in causal order: the ACME CNAME delegation, the wildcard certificate, the
 // ingress credentials, and the default-certificate reference and sync.
 // Downstream inputs are only collected once their upstream reports a result,
@@ -191,11 +191,11 @@ func ingressReadyAggregate(inputs []ingressReadyInput) (status metav1.ConditionS
 	}
 	switch status {
 	case metav1.ConditionTrue:
-		reason = "IngressReady"
+		reason = "DefaultIngressReady"
 	case metav1.ConditionFalse:
-		reason = "IngressNotReady"
+		reason = "DefaultIngressNotReady"
 	default:
-		reason = "IngressReadinessUnknown"
+		reason = "DefaultIngressReadinessUnknown"
 	}
 	message = strings.Join(sentences, " ")
 	return status, reason, message

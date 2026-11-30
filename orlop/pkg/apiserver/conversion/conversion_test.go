@@ -624,12 +624,12 @@ func TestConverter_FilterNonPublicConditions(t *testing.T) {
 			},
 		},
 		{
-			name: "keeps IngressReady for Cluster",
+			name: "keeps DefaultIngressReady for Cluster",
 			kind: "Cluster",
 			obj: newTestObject(
 				withStatus(map[string]interface{}{
 					"conditions": []interface{}{
-						map[string]interface{}{"type": "IngressReady", "status": "False"},
+						map[string]interface{}{"type": "DefaultIngressReady", "status": "False"},
 						map[string]interface{}{"type": "IngressCredentialsReady", "status": "False"},
 						map[string]interface{}{"type": "IngressDefaultCertificateReady", "status": "True"},
 					},
@@ -642,8 +642,8 @@ func TestConverter_FilterNonPublicConditions(t *testing.T) {
 					t.Fatalf("Expected 1 public condition, got %d", len(conditions))
 				}
 				conditionType := conditions[0].(map[string]interface{})["type"].(string)
-				if conditionType != "IngressReady" {
-					t.Errorf("Expected IngressReady, got %v", conditionType)
+				if conditionType != "DefaultIngressReady" {
+					t.Errorf("Expected DefaultIngressReady, got %v", conditionType)
 				}
 			},
 		},

@@ -286,11 +286,11 @@ func TestReconcile_IngressConditionsGateAvailability(t *testing.T) {
 	}
 }
 
-// TestReconcile_IngressReadyAggregate verifies the IngressReady aggregate:
+// TestReconcile_DefaultIngressReadyAggregate verifies the DefaultIngressReady aggregate:
 // True only when every input of the ingress chain reports True, False with
 // each failing input's message concatenated as sentences, Unknown when
 // observations are missing from fresh feedback.
-func TestReconcile_IngressReadyAggregate(t *testing.T) {
+func TestReconcile_DefaultIngressReadyAggregate(t *testing.T) {
 	const certKey = "cert-manager.io/v1/certificates/clusters-%s/ingress-default-cert"
 
 	t.Run("ready when the whole chain reports True", func(t *testing.T) {
@@ -324,10 +324,10 @@ func TestReconcile_IngressReadyAggregate(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, store.statusWriter.called)
 
-		ingressReady := meta.FindStatusCondition(store.statusWriter.captured.(*privatev1.Cluster).Status.Conditions, "IngressReady")
+		ingressReady := meta.FindStatusCondition(store.statusWriter.captured.(*privatev1.Cluster).Status.Conditions, "DefaultIngressReady")
 		require.NotNil(t, ingressReady)
 		require.Equal(t, metav1.ConditionTrue, ingressReady.Status)
-		require.Equal(t, "IngressReady", ingressReady.Reason)
+		require.Equal(t, "DefaultIngressReady", ingressReady.Reason)
 		require.Empty(t, ingressReady.Message)
 	})
 
@@ -364,10 +364,10 @@ func TestReconcile_IngressReadyAggregate(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, store.statusWriter.called)
 
-		ingressReady := meta.FindStatusCondition(store.statusWriter.captured.(*privatev1.Cluster).Status.Conditions, "IngressReady")
+		ingressReady := meta.FindStatusCondition(store.statusWriter.captured.(*privatev1.Cluster).Status.Conditions, "DefaultIngressReady")
 		require.NotNil(t, ingressReady)
 		require.Equal(t, metav1.ConditionFalse, ingressReady.Status)
-		require.Equal(t, "IngressNotReady", ingressReady.Reason)
+		require.Equal(t, "DefaultIngressNotReady", ingressReady.Reason)
 		require.Equal(t, "The ingress service account was not found. Secret not found.", ingressReady.Message)
 	})
 
@@ -405,10 +405,10 @@ func TestReconcile_IngressReadyAggregate(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, store.statusWriter.called)
 
-		ingressReady := meta.FindStatusCondition(store.statusWriter.captured.(*privatev1.Cluster).Status.Conditions, "IngressReady")
+		ingressReady := meta.FindStatusCondition(store.statusWriter.captured.(*privatev1.Cluster).Status.Conditions, "DefaultIngressReady")
 		require.NotNil(t, ingressReady)
 		require.Equal(t, metav1.ConditionUnknown, ingressReady.Status)
-		require.Equal(t, "IngressReadinessUnknown", ingressReady.Reason)
+		require.Equal(t, "DefaultIngressReadinessUnknown", ingressReady.Reason)
 		// The credentials and sync sub-conditions were reset to Unknown with
 		// their own message this reconcile; the aggregate must carry that text
 		// through instead of the synthesized fallback.
@@ -435,15 +435,15 @@ func TestReconcile_IngressReadyAggregate(t *testing.T) {
 		_, err := r.Reconcile(context.Background(), clusterReq(clusterID))
 		require.NoError(t, err)
 
-		require.Nil(t, meta.FindStatusCondition(store.statusWriter.captured.(*privatev1.Cluster).Status.Conditions, "IngressReady"),
-			"IngressReady must not be written for clusters that do not enable Ingress")
+		require.Nil(t, meta.FindStatusCondition(store.statusWriter.captured.(*privatev1.Cluster).Status.Conditions, "DefaultIngressReady"),
+			"DefaultIngressReady must not be written for clusters that do not enable Ingress")
 	})
 }
 
-// TestReconcile_IngressReadyWithoutFeedback verifies the cold-start path:
-// with ingress enabled but no status feedback at all, IngressReady is
+// TestReconcile_DefaultIngressReadyWithoutFeedback verifies the cold-start path:
+// with ingress enabled but no status feedback at all, DefaultIngressReady is
 // Unknown and its message names the unreported inputs.
-func TestReconcile_IngressReadyWithoutFeedback(t *testing.T) {
+func TestReconcile_DefaultIngressReadyWithoutFeedback(t *testing.T) {
 	clusterID := "cluster-ingress-no-status"
 
 	cluster := clusterWithIngressEmail(clusterID, "ingress@my-project.iam.gserviceaccount.com")
@@ -454,10 +454,10 @@ func TestReconcile_IngressReadyWithoutFeedback(t *testing.T) {
 	_, err := r.Reconcile(context.Background(), clusterReq(clusterID))
 	require.NoError(t, err)
 
-	ingressReady := meta.FindStatusCondition(store.statusWriter.captured.(*privatev1.Cluster).Status.Conditions, "IngressReady")
+	ingressReady := meta.FindStatusCondition(store.statusWriter.captured.(*privatev1.Cluster).Status.Conditions, "DefaultIngressReady")
 	require.NotNil(t, ingressReady)
 	require.Equal(t, metav1.ConditionUnknown, ingressReady.Status)
-	require.Equal(t, "IngressReadinessUnknown", ingressReady.Reason)
+	require.Equal(t, "DefaultIngressReadinessUnknown", ingressReady.Reason)
 	require.Equal(t, "The platform has not reported the ACME DNS delegation CNAME status. "+
 		"The platform has not reported the ingress service account credentials status.", ingressReady.Message)
 }

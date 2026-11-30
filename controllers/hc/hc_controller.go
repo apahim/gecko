@@ -525,7 +525,7 @@ func (r *Reconciler) setWaitingConditions(cluster *privatev1.Cluster, reason, me
 	var c bool
 	if ingressSpecEnabled(cluster) {
 		c = meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-			Type:               "IngressReady",
+			Type:               "DefaultIngressReady",
 			Status:             metav1.ConditionUnknown,
 			Reason:             reason,
 			Message:            message,
@@ -584,7 +584,7 @@ func (r *Reconciler) applyStatusConditions(cluster *privatev1.Cluster, mwStatus 
 		var i bool
 		if enableIngress {
 			i = meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-				Type:               "IngressReady",
+				Type:               "DefaultIngressReady",
 				Status:             metav1.ConditionFalse,
 				Reason:             "ResourcesNotFound",
 				Message:            "Resources have not been applied yet",
