@@ -32,6 +32,29 @@ const (
 
 var testNow = time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
 
+// npuTestPin is derived from npuObservedTemplate's executable contract, so
+// the boundary's direct template observation can verify the pin.
+var npuTestPin = func() privatev1.WIFConfigTemplateReference {
+	digest, err := privatev1.WIFConfigDigest(privatev1.WIFConfigTemplateSpec{SchemaVersion: 1})
+	if err != nil {
+		panic(err)
+	}
+	return privatev1.WIFConfigTemplateReference{Name: "4.22.0", UID: "template-uid", Digest: digest}
+}()
+
+// npuObservedTemplate returns the live pinned template in the given
+// verification state, as the boundary's direct catalog observation sees it.
+func npuObservedTemplate(verified bool) *privatev1.WIFConfigTemplate {
+	template := &privatev1.WIFConfigTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: npuTestPin.Name, UID: types.UID(npuTestPin.UID)},
+		Spec:       privatev1.WIFConfigTemplateSpec{SchemaVersion: 1},
+	}
+	if verified {
+		template.Spec.Verified = ptr.To(true)
+	}
+	return template
+}
+
 func testObjects() (*privatev1.NodePool, *privatev1.Cluster, *privatev1.Version) {
 	pool := &privatev1.NodePool{
 		ObjectMeta: metav1.ObjectMeta{Name: testPool, Namespace: testNamespace, Generation: 1},
@@ -377,4 +400,86 @@ func TestPendingScheduleCanChangeWhilePoolProgresses(t *testing.T) {
 	require.NoError(t, c.Status().Update(t.Context(), updated))
 	reconcilePool(t, r)
 	require.True(t, privatev1.NodePoolUpgradeActive(getPool(t, c)))
+}
+
+// The shared IAM dispatch predicate blocks an otherwise valid upgrade at the
+// scheduling boundary: the target stays selected and waiting (not degraded,
+// not submitted), and the block releases once the customer asserts the exact
+// pinned contract on the Cluster.
+func TestIAMDispatchBlocksSchedulingWithoutDegrading(t *testing.T) {
+	pool, cluster, release := testObjects()
+	release.Spec.WIFConfigTemplateReference = &npuTestPin
+	meta.SetStatusCondition(&release.Status.Conditions, metav1.Condition{Type: privatev1.VersionAvailable, Status: metav1.ConditionTrue, Reason: "Available", ObservedGeneration: release.Generation})
+	r, c := testReconciler(t, pool, cluster, release, npuObservedTemplate(true))
+	r.WithIAMDispatchEnforcement(true)
+
+	require.Equal(t, waitInterval, reconcilePool(t, r).RequeueAfter)
+	updated := getPool(t, c)
+	require.Equal(t, "4.22.14", updated.Status.Version, "the observed release must be kept")
+	require.False(t, privatev1.NodePoolReleaseApproved(updated), "the target must not be approved while uncovered")
+	require.Equal(t, pool.Spec.Release.Version, updated.Spec.Release.Version)
+	scheduled := meta.FindStatusCondition(updated.Status.Conditions, conditionScheduled)
+	require.NotNil(t, scheduled)
+	require.Equal(t, metav1.ConditionFalse, scheduled.Status)
+	require.Equal(t, privatev1.WIFConfigUpdateRequired, scheduled.Reason)
+	require.False(t, meta.IsStatusConditionTrue(updated.Status.Conditions, conditionDegraded), "an IAM prerequisite is not a rejected configuration")
+	submitted := meta.FindStatusCondition(updated.Status.Conditions, privatev1.NodePoolUpgradeSubmitted)
+	require.NotNil(t, submitted)
+	require.Equal(t, metav1.ConditionFalse, submitted.Status)
+	require.Equal(t, "NotSubmitted", submitted.Reason)
+
+	// The customer asserts the exact pinned contract; scheduling proceeds.
+	updatedCluster := &privatev1.Cluster{}
+	require.NoError(t, c.Get(t.Context(), types.NamespacedName{Namespace: cluster.Namespace, Name: cluster.Name}, updatedCluster))
+	updatedCluster.Spec.Platform.GCP = &privatev1.GCPClusterPlatform{IAM: &privatev1.ClusterIAMSpec{
+		TemplateApplications: []privatev1.WIFConfigTemplateReference{*release.Spec.WIFConfigTemplateReference},
+	}}
+	require.NoError(t, c.Update(t.Context(), updatedCluster))
+	reconcilePool(t, r)
+	require.True(t, privatev1.NodePoolReleaseApproved(getPool(t, c)), "approval resumes once the contract is asserted")
+}
+
+// An unavailable version contract blocks scheduling with the platform action
+// reason, still without degrading the target.
+func TestIAMDispatchBlocksOnUnavailableVersionContract(t *testing.T) {
+	pool, cluster, release := testObjects()
+	release.Spec.WIFConfigTemplateReference = &npuTestPin
+	meta.SetStatusCondition(&release.Status.Conditions, metav1.Condition{Type: privatev1.VersionAvailable, Status: metav1.ConditionFalse, Reason: "TemplateUnverified", ObservedGeneration: release.Generation})
+	cluster.Spec.Platform.GCP = &privatev1.GCPClusterPlatform{IAM: &privatev1.ClusterIAMSpec{
+		TemplateApplications: []privatev1.WIFConfigTemplateReference{*release.Spec.WIFConfigTemplateReference},
+	}}
+	r, c := testReconciler(t, pool, cluster, release)
+	r.WithIAMDispatchEnforcement(true)
+
+	require.Equal(t, waitInterval, reconcilePool(t, r).RequeueAfter)
+	updated := getPool(t, c)
+	require.False(t, privatev1.NodePoolReleaseApproved(updated))
+	scheduled := meta.FindStatusCondition(updated.Status.Conditions, conditionScheduled)
+	require.NotNil(t, scheduled)
+	require.Equal(t, metav1.ConditionFalse, scheduled.Status)
+	require.Equal(t, privatev1.VersionIAMUnavailable, scheduled.Reason)
+	require.Contains(t, scheduled.Message, "TemplateUnverified")
+	require.False(t, meta.IsStatusConditionTrue(updated.Status.Conditions, conditionDegraded))
+}
+
+// The IAM dispatch check evaluates the NodePool's own channel group — the
+// same group ValidateNodePoolUpgradeTarget uses — so a pool in a different
+// group than its parent Cluster passes validation and is never IAM-blocked
+// on channel membership afterwards.
+func TestIAMDispatchUsesNodePoolChannelGroup(t *testing.T) {
+	pool, cluster, release := testObjects()
+	pool.Spec.Release.ChannelGroup = "fast"
+	release.Spec.ChannelGroups = []string{"fast"}
+	release.Spec.WIFConfigTemplateReference = &npuTestPin
+	meta.SetStatusCondition(&release.Status.Conditions, metav1.Condition{Type: privatev1.VersionAvailable, Status: metav1.ConditionTrue, Reason: "Available", ObservedGeneration: release.Generation})
+	cluster.Spec.Platform.GCP = &privatev1.GCPClusterPlatform{IAM: &privatev1.ClusterIAMSpec{
+		TemplateApplications: []privatev1.WIFConfigTemplateReference{npuTestPin},
+	}}
+	r, c := testReconciler(t, pool, cluster, release, npuObservedTemplate(true))
+	r.WithIAMDispatchEnforcement(true)
+
+	reconcilePool(t, r)
+	require.True(t, privatev1.NodePoolReleaseApproved(getPool(t, c)),
+		"a target published in the pool's own channel group must not be IAM-blocked")
+	require.False(t, meta.IsStatusConditionTrue(getPool(t, c).Status.Conditions, conditionDegraded))
 }

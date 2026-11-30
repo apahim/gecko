@@ -18,6 +18,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -73,6 +75,7 @@ func (m *mockStatusWriter) Apply(_ context.Context, _ runtime.ApplyConfiguration
 type mockStoreClient struct {
 	cluster        *privatev1.Cluster
 	channel        *privatev1.Channel
+	template       *privatev1.WIFConfigTemplate
 	statusWriter   *mockStatusWriter
 	updateCalled   bool
 	updated        client.Object
@@ -111,6 +114,15 @@ func (m *mockStoreClient) Get(_ context.Context, key client.ObjectKey, obj clien
 			return apierrors.NewNotFound(schema.GroupResource{Resource: "channel"}, "")
 		}
 		*typed = *m.channel.DeepCopy()
+		return nil
+	case *privatev1.WIFConfigTemplate:
+		// The boundary observes the pinned template directly; the default
+		// catalog has no template so tests opt in to the verified pin and
+		// override it for revocation and staleness observations.
+		if m.template == nil || m.template.Name != key.Name {
+			return apierrors.NewNotFound(schema.GroupResource{Resource: "wifconfigtemplates"}, "")
+		}
+		*typed = *m.template.DeepCopy()
 		return nil
 	default:
 		return fmt.Errorf("unexpected type %T", obj)
@@ -1326,4 +1338,163 @@ func TestReconcile_ConfigurationPreparationFailureDoesNotRetry(t *testing.T) {
 		"configuration failures must stay blocked until corrected")
 	require.Equal(t, "4.23.8", store.cluster.Spec.Release.Version)
 	require.Equal(t, "PreparationFailed", meta.FindStatusCondition(store.cluster.Status.Conditions, conditionDegraded).Reason)
+}
+
+// ---------------------------------------------------------------------------
+// IAM dispatch predicate at the approval boundary
+// ---------------------------------------------------------------------------
+
+// cpuTestTemplateSpec is the live catalog contract the pinned references in
+// these tests observe; its executable digest is derived, never invented, so
+// the boundary's direct template observation can verify the pin.
+var cpuTestTemplateSpec = privatev1.WIFConfigTemplateSpec{SchemaVersion: 1}
+
+func cpuTestPin() privatev1.WIFConfigTemplateReference {
+	digest, err := privatev1.WIFConfigDigest(cpuTestTemplateSpec)
+	if err != nil {
+		panic(err)
+	}
+	return privatev1.WIFConfigTemplateReference{Name: "4.15.0", UID: "template-uid", Digest: digest}
+}
+
+// cpuObservedTemplate returns the live pinned template in the given
+// verification state, as the boundary's direct catalog observation sees it.
+func cpuObservedTemplate(verified bool) *privatev1.WIFConfigTemplate {
+	pin := cpuTestPin()
+	template := &privatev1.WIFConfigTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: pin.Name, UID: types.UID(pin.UID)},
+		Spec:       cpuTestTemplateSpec,
+	}
+	if verified {
+		template.Spec.Verified = ptr.To(true)
+	}
+	return template
+}
+
+func pinnedCatalogRelease() privatev1.Version {
+	release := privatev1.Version{ObjectMeta: metav1.ObjectMeta{Name: "4.15.1", Generation: 1}}
+	release.Spec.ChannelGroups = []string{"stable"}
+	pin := cpuTestPin()
+	release.Spec.WIFConfigTemplateReference = &pin
+	meta.SetStatusCondition(&release.Status.Conditions, metav1.Condition{
+		Type: privatev1.VersionAvailable, Status: metav1.ConditionTrue, Reason: "Available", ObservedGeneration: 1,
+	})
+	return release
+}
+
+func assertIAMGate(t *testing.T, captured *privatev1.Cluster) {
+	t.Helper()
+	available := meta.FindStatusCondition(captured.Status.Conditions, conditionAvailable)
+	require.NotNil(t, available)
+	require.Equal(t, metav1.ConditionFalse, available.Status)
+	require.Equal(t, privatev1.WIFConfigUpdateRequired, available.Reason, "missing target coverage must surface as WIFConfigUpdateRequired, never NoUpgradeAvailable")
+	accepted := meta.FindStatusCondition(captured.Status.Conditions, privatev1.ControlPlaneUpgradeAccepted)
+	require.Equal(t, metav1.ConditionFalse, accepted.Status)
+	require.Equal(t, privatev1.WIFConfigUpdateRequired, accepted.Reason)
+	require.Equal(t, metav1.ConditionFalse, meta.FindStatusCondition(captured.Status.Conditions, conditionDegraded).Status, "an IAM prerequisite is not a configuration failure")
+}
+
+// Customer-requested approval is gated by the shared IAM dispatch predicate:
+// the target is blocked as WIFConfigUpdateRequired (not NoUpgradeAvailable and
+// not degraded) until the customer asserts the exact pinned contract.
+func TestReconcile_IAMGateBlocksCustomerApprovalUntilContractAsserted(t *testing.T) {
+	cluster := readyCluster("4.15.0", []string{"4.15.1"})
+	cluster.Spec.Release.Version = "4.15.1"
+
+	r, store := buildReconciler(t, cluster)
+	store.releases = []privatev1.Version{pinnedCatalogRelease()}
+	store.template = cpuObservedTemplate(true)
+	r.WithIAMDispatchEnforcement(true)
+
+	result, err := r.Reconcile(context.Background(), clusterReq("cluster-1"))
+	require.NoError(t, err)
+	require.Equal(t, requeuePending, result.RequeueAfter)
+	require.False(t, store.updateCalled, "the target release must not be normalized into the spec while blocked")
+	assertIAMGate(t, store.statusWriter.captured.(*privatev1.Cluster))
+
+	// The customer asserts the exact pinned contract; approval proceeds.
+	store.cluster.Spec.Platform = privatev1.ClusterPlatformSpec{GCP: &privatev1.GCPClusterPlatform{
+		IAM: &privatev1.ClusterIAMSpec{TemplateApplications: []privatev1.WIFConfigTemplateReference{
+			*store.releases[0].Spec.WIFConfigTemplateReference,
+		}},
+	}}
+	result, err = r.Reconcile(context.Background(), clusterReq("cluster-1"))
+	require.NoError(t, err)
+	require.Equal(t, requeueObserving, result.RequeueAfter)
+	captured := store.statusWriter.captured.(*privatev1.Cluster)
+	require.True(t, meta.IsStatusConditionTrue(captured.Status.Conditions, privatev1.ControlPlaneUpgradeAccepted))
+	require.NotNil(t, captured.Status.ControlPlaneUpgrade)
+	require.Equal(t, "4.15.1", captured.Status.ControlPlaneUpgrade.TargetVersion)
+	require.Equal(t, privatev1.TargetSourceCustomer, captured.Status.ControlPlaneUpgrade.TargetSource)
+}
+
+// Automatic approval is gated by the same shared predicate with the same
+// reason: the advertised target exists and stays selected, never silently
+// replaced by an alternative or reported as NoUpgradeAvailable.
+func TestReconcile_IAMGateBlocksAutomaticApprovalWithUpdateRequired(t *testing.T) {
+	cluster := readyCluster("4.15.0", []string{"4.15.1"})
+
+	r, store := buildReconciler(t, cluster)
+	store.releases = []privatev1.Version{pinnedCatalogRelease()}
+	store.template = cpuObservedTemplate(true)
+	r.WithIAMDispatchEnforcement(true)
+
+	result, err := r.Reconcile(context.Background(), clusterReq("cluster-1"))
+	require.NoError(t, err)
+	require.Equal(t, requeuePending, result.RequeueAfter)
+	require.False(t, store.updateCalled)
+	captured := store.statusWriter.captured.(*privatev1.Cluster)
+	assertIAMGate(t, captured)
+	require.Nil(t, captured.Status.ControlPlaneUpgrade, "no target may be recorded while the gate blocks")
+	require.Equal(t, "4.15.0", store.cluster.Spec.Release.Version, "the spec must stay on the observed release")
+}
+
+// An unavailable version contract blocks approval with the platform action
+// reason, carrying the Version's own availability reason.
+func TestReconcile_IAMGateBlocksAutomaticApprovalOnUnavailableContract(t *testing.T) {
+	cluster := readyCluster("4.15.0", []string{"4.15.1"})
+	release := pinnedCatalogRelease()
+	meta.SetStatusCondition(&release.Status.Conditions, metav1.Condition{
+		Type: privatev1.VersionAvailable, Status: metav1.ConditionFalse, Reason: "TemplateUnverified", Message: "TemplateUnverified", ObservedGeneration: 1,
+	})
+
+	r, store := buildReconciler(t, cluster)
+	store.releases = []privatev1.Version{release}
+	r.WithIAMDispatchEnforcement(true)
+
+	result, err := r.Reconcile(context.Background(), clusterReq("cluster-1"))
+	require.NoError(t, err)
+	require.Equal(t, requeuePending, result.RequeueAfter)
+	captured := store.statusWriter.captured.(*privatev1.Cluster)
+	available := meta.FindStatusCondition(captured.Status.Conditions, conditionAvailable)
+	require.Equal(t, metav1.ConditionFalse, available.Status)
+	require.Equal(t, privatev1.VersionIAMUnavailable, available.Reason)
+	require.Contains(t, available.Message, "TemplateUnverified")
+	require.Nil(t, captured.Status.ControlPlaneUpgrade)
+}
+
+// The revocation race Plan §5 closes: the Version's Available condition is a
+// version-sync snapshot that has not caught up with the template flip, so
+// only the boundary's direct template observation sees the revocation. The
+// approval is blocked in the same reconcile, not one eligibility interval
+// later, and never reported as NoUpgradeAvailable.
+func TestReconcile_IAMGateBlocksApprovalOnRevokedTemplateDespiteStaleCondition(t *testing.T) {
+	cluster := readyCluster("4.15.0", []string{"4.15.1"})
+	cluster.Spec.Release.Version = "4.15.1"
+
+	r, store := buildReconciler(t, cluster)
+	store.releases = []privatev1.Version{pinnedCatalogRelease()}
+	store.template = cpuObservedTemplate(false)
+	r.WithIAMDispatchEnforcement(true)
+
+	result, err := r.Reconcile(context.Background(), clusterReq("cluster-1"))
+	require.NoError(t, err)
+	require.Equal(t, requeuePending, result.RequeueAfter)
+	require.False(t, store.updateCalled, "the target release must not be normalized into the spec while blocked")
+	captured := store.statusWriter.captured.(*privatev1.Cluster)
+	available := meta.FindStatusCondition(captured.Status.Conditions, conditionAvailable)
+	require.Equal(t, metav1.ConditionFalse, available.Status)
+	require.Equal(t, privatev1.VersionIAMUnavailable, available.Reason)
+	require.Contains(t, available.Message, "TemplateUnverified", "the direct observation carries the revocation reason")
+	require.Nil(t, captured.Status.ControlPlaneUpgrade)
 }

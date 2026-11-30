@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/openshift-online/gecko/controllers/util/catalog"
 	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -94,7 +95,7 @@ func TestRefreshEligibilityUnverifiedHighestMatchBlocks(t *testing.T) {
 	assert.Equal(t, "5.0.3", version.Spec.WIFConfigTemplateReference.Name, "the unverified highest match is pinned, not the lower verified boundary")
 	condition := availabilityCondition(t, store, "5.0.6")
 	assert.Equal(t, metav1.ConditionFalse, condition.Status)
-	assert.Equal(t, availabilityReasonTemplateUnverified, condition.Reason)
+	assert.Equal(t, catalog.ReasonTemplateUnverified, condition.Reason)
 }
 
 // Pins are immutable: a later higher applicable boundary produces a
@@ -134,7 +135,7 @@ func TestRefreshEligibilityStaleReference(t *testing.T) {
 
 			condition := availabilityCondition(t, store, "5.0.6")
 			assert.Equal(t, metav1.ConditionFalse, condition.Status)
-			assert.Equal(t, availabilityReasonTemplateStale, condition.Reason)
+			assert.Equal(t, catalog.ReasonTemplateReferenceStale, condition.Reason)
 		})
 	}
 }
