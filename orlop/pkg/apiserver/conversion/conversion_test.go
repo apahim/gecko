@@ -630,8 +630,8 @@ func TestConverter_FilterNonPublicConditions(t *testing.T) {
 				withStatus(map[string]interface{}{
 					"conditions": []interface{}{
 						map[string]interface{}{"type": "DefaultIngressReady", "status": "False"},
-						map[string]interface{}{"type": "IngressCredentialsReady", "status": "False"},
-						map[string]interface{}{"type": "IngressDefaultCertificateReady", "status": "True"},
+						map[string]interface{}{"type": "DefaultIngressCredentialsReady", "status": "False"},
+						map[string]interface{}{"type": "DefaultIngressCertificateSynced", "status": "True"},
 					},
 				}),
 			),

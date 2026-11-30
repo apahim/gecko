@@ -69,7 +69,7 @@ func TestReconcile_DefaultIngressCertificateStagedAfterReady(t *testing.T) {
 		}},
 	}
 	cluster.Status.Conditions = []metav1.Condition{{
-		Type: "IngressCertificateReady", Status: metav1.ConditionTrue, Reason: "CertificateReady",
+		Type: "DefaultIngressCertificateIssued", Status: metav1.ConditionTrue, Reason: "CertificateReady",
 	}}
 
 	tr := mock.New()
@@ -111,7 +111,7 @@ func TestReconcile_DefaultIngressCertificateSurvivesEmptyCertRead(t *testing.T) 
 	}
 	// The certificate was Ready at the end of the previous reconcile...
 	cluster.Status.Conditions = []metav1.Condition{{
-		Type: "IngressCertificateReady", Status: metav1.ConditionTrue, Reason: "CertificateReady",
+		Type: "DefaultIngressCertificateIssued", Status: metav1.ConditionTrue, Reason: "CertificateReady",
 	}}
 
 	tr := mock.New()
@@ -139,12 +139,12 @@ func TestReconcile_DefaultIngressCertificateSurvivesEmptyCertRead(t *testing.T) 
 
 	captured := storeClient.statusWriter.captured.(*privatev1.Cluster)
 	require.Equal(t, metav1.ConditionFalse,
-		meta.FindStatusCondition(captured.Status.Conditions, "IngressCertificateReady").Status,
+		meta.FindStatusCondition(captured.Status.Conditions, "DefaultIngressCertificateIssued").Status,
 		"the empty certificate read must be reflected")
-	applied := meta.FindStatusCondition(captured.Status.Conditions, "IngressDefaultCertificateApplied")
+	applied := meta.FindStatusCondition(captured.Status.Conditions, "DefaultIngressCertificateApplied")
 	require.NotNil(t, applied, "rendering the reference must set the Gecko-owned marker")
 	require.Equal(t, metav1.ConditionTrue, applied.Status)
-	require.Nil(t, meta.FindStatusCondition(captured.Status.Conditions, "IngressDefaultCertificateReady"),
+	require.Nil(t, meta.FindStatusCondition(captured.Status.Conditions, "DefaultIngressCertificateSynced"),
 		"HyperShift has not reported the sync yet")
 
 	// Reconcile 2: same empty read, still no HyperShift report — the reference
@@ -196,8 +196,8 @@ func TestReconcile_IngressConditionsResetWhenObservationMissing(t *testing.T) {
 				},
 			}
 			cluster.Status.Conditions = []metav1.Condition{
-				{Type: "IngressCredentialsReady", Status: metav1.ConditionTrue, Reason: "AsExpected"},
-				{Type: "IngressDefaultCertificateReady", Status: metav1.ConditionTrue, Reason: "AsExpected"},
+				{Type: "DefaultIngressCredentialsReady", Status: metav1.ConditionTrue, Reason: "AsExpected"},
+				{Type: "DefaultIngressCertificateSynced", Status: metav1.ConditionTrue, Reason: "AsExpected"},
 			}
 
 			tr := mock.New()
@@ -214,7 +214,7 @@ func TestReconcile_IngressConditionsResetWhenObservationMissing(t *testing.T) {
 			require.True(t, storeClient.statusWriter.called)
 
 			updated := storeClient.statusWriter.captured.(*privatev1.Cluster)
-			for _, conditionType := range []string{"IngressCredentialsReady", "IngressDefaultCertificateReady"} {
+			for _, conditionType := range []string{"DefaultIngressCredentialsReady", "DefaultIngressCertificateSynced"} {
 				condition := meta.FindStatusCondition(updated.Status.Conditions, conditionType)
 				require.NotNil(t, condition)
 				require.Equal(t, tc.wantStatus, condition.Status, conditionType)
@@ -234,13 +234,13 @@ func TestReconcile_IngressConditionsGateAvailability(t *testing.T) {
 		{
 			name:          "ingress credentials missing",
 			conditionType: "IngressCredentialsFound",
-			conditionName: "IngressCredentialsReady",
+			conditionName: "DefaultIngressCredentialsReady",
 			reason:        "IngressServiceAccountNotFound",
 		},
 		{
 			name:          "default certificate missing",
 			conditionType: "IngressDefaultCertificateSynced",
-			conditionName: "IngressDefaultCertificateReady",
+			conditionName: "DefaultIngressCertificateSynced",
 			reason:        "SecretNotFound",
 		},
 	} {
@@ -300,8 +300,8 @@ func TestReconcile_DefaultIngressReadyAggregate(t *testing.T) {
 
 		cluster := clusterWithIngressEmail(clusterID, "ingress@my-project.iam.gserviceaccount.com")
 		cluster.Status.Conditions = []metav1.Condition{
-			{Type: "IngressCertificateReady", Status: metav1.ConditionTrue, Reason: "CertificateReady"},
-			{Type: "IngressDefaultCertificateApplied", Status: metav1.ConditionTrue, Reason: "ReferenceApplied"},
+			{Type: "DefaultIngressCertificateIssued", Status: metav1.ConditionTrue, Reason: "CertificateReady"},
+			{Type: "DefaultIngressCertificateApplied", Status: metav1.ConditionTrue, Reason: "ReferenceApplied"},
 		}
 		conditions, err := json.Marshal([]metav1.Condition{
 			{Type: "GCPACMECNAMEAvailable", Status: metav1.ConditionTrue, Reason: "GCPSuccess"},
@@ -338,8 +338,8 @@ func TestReconcile_DefaultIngressReadyAggregate(t *testing.T) {
 
 		cluster := clusterWithIngressEmail(clusterID, "ingress@my-project.iam.gserviceaccount.com")
 		cluster.Status.Conditions = []metav1.Condition{
-			{Type: "IngressCertificateReady", Status: metav1.ConditionTrue, Reason: "CertificateReady"},
-			{Type: "IngressDefaultCertificateApplied", Status: metav1.ConditionTrue, Reason: "ReferenceApplied"},
+			{Type: "DefaultIngressCertificateIssued", Status: metav1.ConditionTrue, Reason: "CertificateReady"},
+			{Type: "DefaultIngressCertificateApplied", Status: metav1.ConditionTrue, Reason: "ReferenceApplied"},
 		}
 		conditions, err := json.Marshal([]metav1.Condition{
 			{Type: "GCPACMECNAMEAvailable", Status: metav1.ConditionTrue, Reason: "GCPSuccess"},
@@ -381,10 +381,10 @@ func TestReconcile_DefaultIngressReadyAggregate(t *testing.T) {
 		// their omission from fresh feedback resets them to Unknown (with their
 		// own message) rather than leaving them absent.
 		cluster.Status.Conditions = []metav1.Condition{
-			{Type: "IngressCertificateReady", Status: metav1.ConditionTrue, Reason: "CertificateReady"},
-			{Type: "IngressCredentialsReady", Status: metav1.ConditionTrue, Reason: "AsExpected"},
-			{Type: "IngressDefaultCertificateReady", Status: metav1.ConditionTrue, Reason: "AsExpected"},
-			{Type: "IngressDefaultCertificateApplied", Status: metav1.ConditionTrue, Reason: "ReferenceApplied"},
+			{Type: "DefaultIngressCertificateIssued", Status: metav1.ConditionTrue, Reason: "CertificateReady"},
+			{Type: "DefaultIngressCredentialsReady", Status: metav1.ConditionTrue, Reason: "AsExpected"},
+			{Type: "DefaultIngressCertificateSynced", Status: metav1.ConditionTrue, Reason: "AsExpected"},
+			{Type: "DefaultIngressCertificateApplied", Status: metav1.ConditionTrue, Reason: "ReferenceApplied"},
 		}
 		conditions, err := json.Marshal([]metav1.Condition{
 			{Type: "GCPACMECNAMEAvailable", Status: metav1.ConditionTrue, Reason: "GCPSuccess"},

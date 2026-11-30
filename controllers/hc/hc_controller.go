@@ -263,9 +263,9 @@ func (r *Reconciler) manifestInput(cluster *privatev1.Cluster) (manifest.Input, 
 	}
 
 	ingress := ingressState{enabled: ingressSpecEnabled(cluster)}
-	ingress.includeCertificate = ingress.enabled && ingressCertificateRequested(cluster)
+	ingress.includeCertificate = ingress.enabled && defaultIngressCertificateRequested(cluster)
 	ingress.includeDefaultCert = ingress.includeCertificate &&
-		(ingressCertificateReady(cluster) || ingressDefaultCertificateApplied(cluster))
+		(defaultIngressCertificateIssued(cluster) || defaultIngressCertificateApplied(cluster))
 
 	// TODO: CreatedBy is not yet in the orlop ClusterSpec.
 	return manifest.Input{
@@ -565,7 +565,7 @@ func (r *Reconciler) applyStatusConditions(cluster *privatev1.Cluster, mwStatus 
 		e, f := false, false
 		if enableIngress {
 			e = meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-				Type:               "IngressCredentialsReady",
+				Type:               "DefaultIngressCredentialsReady",
 				Status:             metav1.ConditionFalse,
 				Reason:             "ResourcesNotFound",
 				Message:            "Resources have not been applied yet",
@@ -574,7 +574,7 @@ func (r *Reconciler) applyStatusConditions(cluster *privatev1.Cluster, mwStatus 
 		}
 		if ingressCertRequested {
 			f = meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-				Type:               "IngressCertificateReady",
+				Type:               "DefaultIngressCertificateIssued",
 				Status:             metav1.ConditionFalse,
 				Reason:             "ResourcesNotFound",
 				Message:            "Resources have not been applied yet",
