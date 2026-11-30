@@ -41,13 +41,27 @@ repository root):
 
 ```
 git tag orlop/vX.Y.Z <commit>
-git tag platform-api/vX.Y.Z <commit>
-git tag controllers/vX.Y.Z <commit>
 git push upstream <tag>
 ```
 
-Tags resolve through the public Go module proxy within minutes. When the
-modules change together, tag each module separately at the same commit.
+Tags resolve through the public Go module proxy within minutes.
+
+Publish dependencies before dependents, and bump requires in between:
+
+1. Tag the dependency first (for example `orlop/vX.Y.Z`) and wait for it to
+   resolve: `go list -m github.com/openshift-online/gecko/orlop@vX.Y.Z`.
+2. Merge a small change updating each dependent module's `go.mod` `require`
+   to the published version (`go get github.com/openshift-online/gecko/orlop@vX.Y.Z`
+   from inside the dependent module). `go mod tidy` does not track the latest
+   tags automatically, and a dependent tagged while still requiring an older
+   sibling version resolves that older version for consumers — which fails to
+   compile if the dependent uses newer sibling APIs. In-tree builds cannot
+   detect the staleness because the directory `replace` directives mask it.
+3. Tag the dependent (for example `platform-api/vX.Y.Z`) at the commit merged
+   in step 2, once every sibling version it requires is resolvable.
+
+The directory `replace` directives make step 2 look optional — in-tree builds
+work either way — but it is required for consumers, who ignore the replaces.
 
 ### Consuming
 
