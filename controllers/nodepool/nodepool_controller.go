@@ -420,7 +420,11 @@ func (r *Reconciler) applyResources(ctx context.Context, np *privatev1.NodePool,
 	upgrading := privatev1.NodePoolUpgradeActive(np) && np.Spec.Release.Version != np.Status.Version
 
 	vr := np.Status.VersionResolution
-	evaluation, err := catalog.EvaluateDispatch(ctx, r.dispatchReader(), cluster, vr.ReleaseVersion, catalog.NodePoolReleaseGroup(np))
+	// The installer boundary evaluates the group the resolved payload was
+	// resolved against, not the current spec group: a spec group change that
+	// has not yet been re-resolved must not re-evaluate the same payload under
+	// a group it was not resolved in.
+	evaluation, err := catalog.EvaluateDispatch(ctx, r.dispatchReader(), cluster, vr.ReleaseVersion, catalog.ResolvedReleaseGroup(catalog.NodePoolReleaseGroup(np), vr))
 	if err != nil {
 		// Zero external Apply when the dispatch predicate cannot be evaluated.
 		return nil, false, fmt.Errorf("nodepool reconciler: evaluate IAM dispatch: %w", err)
@@ -434,18 +438,20 @@ func (r *Reconciler) applyResources(ctx context.Context, np *privatev1.NodePool,
 	// New work is an initial installation or an upgrade. Continued
 	// reconciliation of the observed release is not gated, so a verification
 	// revocation never recalls a committed rollout. An already committed
-	// exact target — matched against the catalog intent, or against the
-	// resolved payload when catalog aging has removed the Version — may be
-	// redelivered after a restart, a revocation or upstream aging; it never
-	// authorizes a different target.
+	// exact target — matched against the catalog intent when the catalog
+	// still serves the Version, or against the resolved payload only when
+	// catalog aging has removed it — may be redelivered after a restart, a
+	// revocation or upstream aging; it never authorizes a different target,
+	// and a recreated Version pinning a different template never inherits an
+	// old receipt's authority.
 	committed := evaluation.Intent.Committed(np.Status.IAMDispatch, string(np.UID), string(cluster.UID)) ||
-		catalog.CommittedPayload(np.Status.IAMDispatch, string(np.UID), string(cluster.UID), vr.ReleaseVersion, vr.ReleaseImage, catalog.NodePoolReleaseGroup(np))
+		(evaluation.Intent == nil && catalog.CommittedPayload(np.Status.IAMDispatch, string(np.UID), string(cluster.UID), vr.ReleaseVersion, vr.ReleaseImage, catalog.ResolvedReleaseGroup(catalog.NodePoolReleaseGroup(np), vr)))
 	newWork := !committed && (upgrading || np.Status.Version == "")
 	// Snapshot before the gate: iamGate mutates np.Status.Conditions in place,
 	// so a MergeFrom patch must diff against the pre-gate object or the gate's
 	// own condition change produces an empty patch and is never persisted.
 	before := np.DeepCopy()
-	blocked, iamConditionChanged := r.iamGate(np, evaluation, newWork)
+	blocked, iamConditionChanged := r.iamGate(np, evaluation, newWork, committed)
 	if blocked {
 		// Refresh the requirements projection in the same write: a blocked
 		// target must not leave the previous generation's projection recorded
@@ -508,15 +514,29 @@ func (r *Reconciler) applyResources(ctx context.Context, np *privatev1.NodePool,
 // and an already committed exact target are not gated: callers fold
 // commitment into newWork. The condition is recorded in both enforcement
 // modes so staged activation can observe what would block; enforcement
-// decides only whether a false condition blocks. It returns whether
-// dispatch is blocked and whether the condition changed.
-func (r *Reconciler) iamGate(np *privatev1.NodePool, evaluation *catalog.DispatchEvaluation, newWork bool) (blocked, conditionChanged bool) {
-	status, reason, message := metav1.ConditionTrue, "IAMPermissionsReady",
+// decides only whether a false condition blocks. Its reason never claims a
+// coverage assertion that was not made: IAMPermissionsReady is used only
+// when the Cluster asserts the pinned contract (a permitted new target
+// implies it), IAMDispatchCommitted when a committed receipt authorizes an
+// unasserted target, and IAMNotGated for ungated maintenance. It returns
+// whether dispatch is blocked and whether the condition changed.
+func (r *Reconciler) iamGate(np *privatev1.NodePool, evaluation *catalog.DispatchEvaluation, newWork, committed bool) (blocked, conditionChanged bool) {
+	status, reason, message := metav1.ConditionTrue, privatev1.IAMPermissionsReady,
 		"The target release IAM contract is asserted for the parent Cluster"
-	if newWork {
+	switch {
+	case newWork:
 		if permitted, blockReason, blockMessage := evaluation.NewWorkPermitted(); !permitted {
 			status, reason, message = metav1.ConditionFalse, blockReason, blockMessage
 		}
+	case evaluation.Covered:
+		// The Cluster asserts the pinned contract, whether or not a receipt
+		// already carries this exact target.
+	case committed:
+		reason, message = privatev1.IAMDispatchCommitted,
+			"A committed dispatch receipt authorizes redelivery of this exact target"
+	default:
+		reason, message = privatev1.IAMNotGated,
+			"Continued reconciliation of the observed release is not IAM-gated"
 	}
 	conditionChanged = setIAMPermissionsCondition(np, status, reason, message)
 	if !r.iamEnforcement {
