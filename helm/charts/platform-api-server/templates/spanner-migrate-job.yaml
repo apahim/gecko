@@ -6,12 +6,22 @@
 # Migrations are idempotent (ensureTable checks existence, handles AlreadyExists).
 # Replace=true allows ArgoCD to delete+recreate the Job when the spec changes
 # (Jobs are immutable in Kubernetes).
+#
+# The Job intentionally uses the same image as the API Deployment: any image
+# bump recreates it and re-runs the migration code shipped with that image,
+# so the migration runner can never be older than the API server. The
+# ensure-style DDL is create-if-missing — it skips tables, indexes and change
+# streams that already exist — so additive changes to existing DDL still
+# require explicit migration handling. There is no separately pinned
+# migration image (GCP-1506): the replay costs a few no-op admin RPCs, while
+# an independent pin let the Job silently keep running an older image than
+# the API server.
 apiVersion: batch/v1
 kind: Job
 metadata:
   name: {{ include "platform-api-server.fullname" . }}-migrate
   labels:
-    {{- include "platform-api-server.migrationLabels" . | nindent 4 }}
+    {{- include "platform-api-server.labels" . | nindent 4 }}
   annotations:
     argocd.argoproj.io/sync-wave: "-5"
     argocd.argoproj.io/sync-options: Force=true,Replace=true
@@ -39,8 +49,8 @@ spec:
         - name: migrate
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
-          image: "{{ .Values.migrationImage.registry }}/{{ .Values.migrationImage.repository }}:{{ .Values.migrationImage.tag | default .Chart.AppVersion }}"
-          imagePullPolicy: {{ .Values.migrationImage.pullPolicy }}
+          image: "{{ .Values.image.registry }}/{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --migrate-only
           env:

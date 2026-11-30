@@ -7,6 +7,16 @@
 # Migrations are idempotent (ensureTable checks existence, handles AlreadyExists).
 # Replace=true allows ArgoCD to delete+recreate the Job when the spec changes
 # (Jobs are immutable in Kubernetes).
+#
+# The Job intentionally uses the same image as the API Deployment: any image
+# bump recreates it and re-runs the migration code shipped with that image,
+# so the migration runner can never be older than the API server. The
+# ensure-style DDL is create-if-missing — it skips tables, indexes and change
+# streams that already exist — so additive changes to existing DDL still
+# require explicit migration handling. There is no separately pinned
+# migration image (GCP-1506): the replay costs a few no-op admin RPCs, while
+# an independent pin let the Job silently keep running an older image than
+# the API server.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -15,7 +25,7 @@ metadata:
     helm.sh/chart: platform-api-server-0.1.0
     app.kubernetes.io/name: platform-api-server
     app.kubernetes.io/instance: wif-phase1
-    app.kubernetes.io/version: "365ddef"
+    app.kubernetes.io/version: "0ea5e7c"
     app.kubernetes.io/managed-by: Helm
   annotations:
     argocd.argoproj.io/sync-wave: "-5"
@@ -48,7 +58,7 @@ spec:
             readOnlyRootFilesystem: true
             seccompProfile:
               type: RuntimeDefault
-          image: "us-docker.pkg.dev/gcp-hcp-commons/gcp-hcp-images/gecko-platform-api-server:365ddef"
+          image: "us-docker.pkg.dev/gcp-hcp-commons/gcp-hcp-images/gecko-platform-api-server:0ea5e7c"
           imagePullPolicy: Always
           args:
             - --migrate-only

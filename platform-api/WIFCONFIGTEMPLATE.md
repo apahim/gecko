@@ -103,13 +103,16 @@ future contract needs its own retained contract data and a new version-boundary
 manifest selected by a new entry. Admission rejecting an immutable change is
 the intended fail-safe, not a reason to delete/recreate the template.
 
-The Spanner DDL migration Job image is pinned independently from the API image
-(`migrationImage`) so API image bumps cannot recreate the `Force=true,Replace=true`
-Job and re-run migrations. Release checklist: any change shipping new Spanner
-DDL must bump `migrationImage.tag` in the same release — the migration Job is
-the only runner of DDL, and a missed bump means the migrations silently never
-run. The golden rendering test pins the current tag but cannot catch a missed
-future bump.
+The Spanner DDL migration Job runs the same image as the API Deployment.
+Any image bump recreates the `Force=true,Replace=true` Job and re-runs the
+migration code shipped with that image, so the migration runner can never be
+older than the API server; no release-checklist pin is involved. The
+ensure-style DDL is create-if-missing — it skips tables, indexes and change
+streams that already exist — so additive changes to existing DDL still
+require explicit migration handling. There is no separately pinned migration
+image (GCP-1506): the replay costs a few no-op admin RPCs, while an
+independent pin let the Job silently keep running an older image than the
+API server.
 
 The chart defaults publish no templates and disable new Cluster assertions.
 Run the local Helm-to-API contract check with:
