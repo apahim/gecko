@@ -377,8 +377,13 @@ func TestReconcile_IngressReadyAggregate(t *testing.T) {
 		groupKey := mustClusterGroupKey("hyperfleet", clusterID)
 
 		cluster := clusterWithIngressEmail(clusterID, "ingress@my-project.iam.gserviceaccount.com")
+		// The feedback-derived sub-conditions exist from previous feedback, so
+		// their omission from fresh feedback resets them to Unknown (with their
+		// own message) rather than leaving them absent.
 		cluster.Status.Conditions = []metav1.Condition{
 			{Type: "IngressCertificateReady", Status: metav1.ConditionTrue, Reason: "CertificateReady"},
+			{Type: "IngressCredentialsReady", Status: metav1.ConditionTrue, Reason: "AsExpected"},
+			{Type: "IngressDefaultCertificateReady", Status: metav1.ConditionTrue, Reason: "AsExpected"},
 			{Type: "IngressDefaultCertificateApplied", Status: metav1.ConditionTrue, Reason: "ReferenceApplied"},
 		}
 		conditions, err := json.Marshal([]metav1.Condition{
@@ -404,8 +409,11 @@ func TestReconcile_IngressReadyAggregate(t *testing.T) {
 		require.NotNil(t, ingressReady)
 		require.Equal(t, metav1.ConditionUnknown, ingressReady.Status)
 		require.Equal(t, "IngressReadinessUnknown", ingressReady.Reason)
-		require.Equal(t, "The platform has not reported the ingress service account credentials status. "+
-			"The platform has not reported the ingress default certificate sync status.", ingressReady.Message)
+		// The credentials and sync sub-conditions were reset to Unknown with
+		// their own message this reconcile; the aggregate must carry that text
+		// through instead of the synthesized fallback.
+		require.Equal(t, "HyperShift is not reporting IngressCredentialsFound. "+
+			"HyperShift is not reporting IngressDefaultCertificateSynced.", ingressReady.Message)
 	})
 
 	t.Run("absent without an ingress service account", func(t *testing.T) {

@@ -175,7 +175,11 @@ func ingressReadyAggregate(inputs []ingressReadyInput) (status metav1.ConditionS
 			if status == metav1.ConditionTrue {
 				status = metav1.ConditionUnknown
 			}
-			sentences = append(sentences, ingressSentence("the platform has not reported "+in.subject+" status"))
+			text := "the platform has not reported " + in.subject + " status"
+			if in.condition != nil && in.condition.Message != "" {
+				text = in.condition.Message
+			}
+			sentences = append(sentences, ingressSentence(text))
 		case in.condition.Status == metav1.ConditionFalse:
 			status = metav1.ConditionFalse
 			text := in.condition.Message
