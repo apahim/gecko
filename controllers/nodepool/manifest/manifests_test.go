@@ -3,6 +3,7 @@ package manifest
 import (
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -123,7 +124,7 @@ func TestBuild_DiskDefaults(t *testing.T) {
 	require.Equal(t, "pd-ssd", bootDisk["diskType"])
 }
 
-func TestBuild_CredentialHelperOnly(t *testing.T) {
+func TestBuild_WorkerGARConfig(t *testing.T) {
 	input := Input{
 		NodePoolID:         "np-count",
 		NodePoolName:       "np-count",
@@ -152,15 +153,21 @@ func TestBuild_CredentialHelperOnly(t *testing.T) {
 	var machineConfig map[string]any
 	require.NoError(t, json.Unmarshal([]byte(configMap.Data["config"]), &machineConfig))
 	require.Equal(t, "MachineConfig", machineConfig["kind"])
-	require.Equal(t, map[string]any{
-		"ignition": map[string]any{"version": "3.2.0"},
-		"storage": map[string]any{"files": []any{map[string]any{
-			"path":      "/usr/local/bin/docker-credential-gcp",
-			"mode":      float64(0o755),
-			"overwrite": true,
-			"user":      map[string]any{"name": "root"},
-			"group":     map[string]any{"name": "root"},
-			"contents":  map[string]any{"source": "data:;base64," + base64.StdEncoding.EncodeToString(credentialHelper)},
-		}}},
-	}, machineConfig["spec"].(map[string]any)["config"])
+	config := machineConfig["spec"].(map[string]any)["config"].(map[string]any)
+	require.Equal(t, map[string]any{"version": "3.2.0"}, config["ignition"])
+	files := config["storage"].(map[string]any)["files"].([]any)
+	require.Len(t, files, 5)
+	require.Contains(t, files, map[string]any{
+		"path":      "/usr/local/bin/docker-credential-gcp",
+		"mode":      float64(0o755),
+		"overwrite": true,
+		"user":      map[string]any{"name": "root"},
+		"group":     map[string]any{"name": "root"},
+		"contents":  map[string]any{"source": "data:;base64," + base64.StdEncoding.EncodeToString(credentialHelper)},
+	})
+	mirror := files[1].(map[string]any)
+	require.Equal(t, "/etc/containers/registries.conf.d/95-gecko-gar.conf", mirror["path"])
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(mirror["contents"].(map[string]any)["source"].(string), "data:;base64,"))
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `location = "northamerica-northeast2-docker.pkg.dev/gcp-hcp-commons-dev/gcp-hcp-quay/openshift-release-dev"`)
 }

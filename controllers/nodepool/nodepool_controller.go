@@ -44,7 +44,7 @@ type Reconciler struct {
 	// back to the cached client when not configured.
 	iamCatalogReader client.Reader
 
-	devGARQuayRepository string
+	garQuayRepository string
 }
 
 // New creates a new nodepool Reconciler.
@@ -70,9 +70,9 @@ func (r *Reconciler) WithCatalogReader(reader client.Reader) *Reconciler {
 	return r
 }
 
-// WithDevGARQuayRepository configures the broad worker mirror for a dev all-in-one.
-func (r *Reconciler) WithDevGARQuayRepository(repository string) *Reconciler {
-	r.devGARQuayRepository = repository
+// WithGARQuayRepository sets the environment's GAR destination for worker pulls.
+func (r *Reconciler) WithGARQuayRepository(repository string) *Reconciler {
+	r.garQuayRepository = repository
 	return r
 }
 
@@ -194,7 +194,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		DiskType:           diskType,
 		ReleaseImage:       np.Status.VersionResolution.ReleaseImage,
 
-		DevGARQuayRepository: r.devGARQuayRepository,
+		GARQuayRepository: r.garQuayRepository,
 	})
 	if err != nil {
 		return reconcile.Result{}, r.preparationFailure(ctx, &np, err)

@@ -34,7 +34,7 @@ type Input struct {
 	DiskType           string // default: "pd-ssd"
 	ReleaseImage       string
 
-	DevGARQuayRepository string // optional broad mirror for a dev all-in-one
+	GARQuayRepository string // overrides the temporary default GAR destination
 }
 
 // Build constructs raw JSON for the NodePool and its worker configuration.
@@ -67,7 +67,7 @@ func Build(input Input) ([][]byte, error) {
 
 	genStr := strconv.FormatInt(input.NodePoolGeneration, 10)
 	namespace := fmt.Sprintf("clusters-%s", input.ClusterID)
-	helperConfig, err := credentialHelperConfig(namespace, input.NodePoolName, input.DevGARQuayRepository)
+	helperConfig, err := credentialHelperConfig(namespace, input.NodePoolName, input.GARQuayRepository)
 	if err != nil {
 		return nil, fmt.Errorf("nodepool manifest: %w", err)
 	}

@@ -18,16 +18,16 @@ var credentialHelper []byte
 
 var garRepositoryName = regexp.MustCompile(`^projects/([a-z0-9-]+)/locations/([a-z0-9-]+)/repositories/([a-z0-9._-]+)$`)
 
-// credentialHelperConfig always installs the helper and optionally activates the dev mirror.
-func credentialHelperConfig(namespace, nodePoolName, devGARQuayRepository string) (*corev1.ConfigMap, error) {
-	files := []map[string]any{workerFile("/usr/local/bin/docker-credential-gcp", 0o755, credentialHelper)}
-	if devGARQuayRepository != "" {
-		devFiles, err := devGARMirrorFiles(devGARQuayRepository)
-		if err != nil {
-			return nil, err
-		}
-		files = append(files, devFiles...)
+// Temporary default for testing. Regional deployments must supply their own repository.
+const defaultGARQuayRepository = "projects/gcp-hcp-commons-dev/locations/northamerica-northeast2/repositories/gcp-hcp-quay"
+
+// credentialHelperConfig installs and configures the worker's GAR credential helper.
+func credentialHelperConfig(namespace, nodePoolName, garQuayRepository string) (*corev1.ConfigMap, error) {
+	mirrorFiles, err := garMirrorFiles(garQuayRepository)
+	if err != nil {
+		return nil, err
 	}
+	files := append([]map[string]any{workerFile("/usr/local/bin/docker-credential-gcp", 0o755, credentialHelper)}, mirrorFiles...)
 
 	machineConfig := map[string]any{
 		"apiVersion": "machineconfiguration.openshift.io/v1",
@@ -69,16 +69,19 @@ func workerFile(path string, mode int, contents []byte) map[string]any {
 	}
 }
 
-func devGARMirrorFiles(repository string) ([]map[string]any, error) {
+func garMirrorFiles(repository string) ([]map[string]any, error) {
+	if repository == "" {
+		repository = defaultGARQuayRepository
+	}
 	parts := garRepositoryName.FindStringSubmatch(repository)
 	if parts == nil {
-		return nil, errors.New("dev GAR repository must be projects/PROJECT/locations/LOCATION/repositories/REPOSITORY")
+		return nil, errors.New("GAR repository must be projects/PROJECT/locations/LOCATION/repositories/REPOSITORY")
 	}
 	host := parts[2] + "-docker.pkg.dev"
 	mirror := fmt.Sprintf("%s/%s/%s/openshift-release-dev", host, parts[1], parts[3])
 
 	// Podman and CRI-O share this worker drop-in. Keep existing auth-file
-	// credentials first, and block the Quay source only for this dev namespace.
+	// credentials first, and block the Quay source only for this namespace.
 	registries := fmt.Sprintf(`credential-helpers = ["containers-auth.json", "gecko-gar"]
 
 [[registry]]
@@ -104,9 +107,9 @@ exec /usr/local/bin/docker-credential-gcp get
 `, host)
 	path := []byte("[Service]\nEnvironment=\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n")
 	return []map[string]any{
-		workerFile("/etc/containers/registries.conf.d/95-gecko-gar-dev.conf", 0o644, []byte(registries)),
+		workerFile("/etc/containers/registries.conf.d/95-gecko-gar.conf", 0o644, []byte(registries)),
 		workerFile("/usr/local/bin/docker-credential-gecko-gar", 0o755, []byte(wrapper)),
-		workerFile("/etc/systemd/system/machine-config-daemon-pull.service.d/95-gecko-gar-dev.conf", 0o644, path),
-		workerFile("/etc/systemd/system/crio.service.d/95-gecko-gar-dev.conf", 0o644, path),
+		workerFile("/etc/systemd/system/machine-config-daemon-pull.service.d/95-gecko-gar.conf", 0o644, path),
+		workerFile("/etc/systemd/system/crio.service.d/95-gecko-gar.conf", 0o644, path),
 	}, nil
 }
