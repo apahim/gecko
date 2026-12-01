@@ -82,7 +82,7 @@ func garMirrorFiles(repository string) ([]map[string]any, error) {
 
 	// Podman and CRI-O share this worker drop-in. Keep existing auth-file
 	// credentials first, and block the Quay source only for this namespace.
-	registries := fmt.Sprintf(`credential-helpers = ["containers-auth.json", "gecko-gar"]
+	registries := fmt.Sprintf(`credential-helpers = ["containers-auth.json", "gar-quay"]
 
 [[registry]]
 prefix = "quay.io/openshift-release-dev"
@@ -102,14 +102,14 @@ if [ "$registry" != %q ]; then
     printf 'credentials not found in native keychain\n'
     exit 1
 fi
-/usr/bin/logger -t gecko-gar "Looking up worker VM credentials for $registry" 2>/dev/null || :
+/usr/bin/logger -t gar-quay "Looking up worker VM credentials for $registry" 2>/dev/null || :
 exec /usr/local/bin/docker-credential-gcp get
 `, host)
 	path := []byte("[Service]\nEnvironment=\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n")
 	return []map[string]any{
-		workerFile("/etc/containers/registries.conf.d/95-gecko-gar.conf", 0o644, []byte(registries)),
-		workerFile("/usr/local/bin/docker-credential-gecko-gar", 0o755, []byte(wrapper)),
-		workerFile("/etc/systemd/system/machine-config-daemon-pull.service.d/95-gecko-gar.conf", 0o644, path),
-		workerFile("/etc/systemd/system/crio.service.d/95-gecko-gar.conf", 0o644, path),
+		workerFile("/etc/containers/registries.conf.d/95-gar-quay.conf", 0o644, []byte(registries)),
+		workerFile("/usr/local/bin/docker-credential-gar-quay", 0o755, []byte(wrapper)),
+		workerFile("/etc/systemd/system/machine-config-daemon-pull.service.d/95-gar-quay.conf", 0o644, path),
+		workerFile("/etc/systemd/system/crio.service.d/95-gar-quay.conf", 0o644, path),
 	}, nil
 }

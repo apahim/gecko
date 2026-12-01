@@ -166,8 +166,9 @@ func TestBuild_WorkerGARConfig(t *testing.T) {
 		"contents":  map[string]any{"source": "data:;base64," + base64.StdEncoding.EncodeToString(credentialHelper)},
 	})
 	mirror := files[1].(map[string]any)
-	require.Equal(t, "/etc/containers/registries.conf.d/95-gecko-gar.conf", mirror["path"])
+	require.Equal(t, "/etc/containers/registries.conf.d/95-gar-quay.conf", mirror["path"])
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(mirror["contents"].(map[string]any)["source"].(string), "data:;base64,"))
 	require.NoError(t, err)
+	require.Contains(t, string(raw), `credential-helpers = ["containers-auth.json", "gar-quay"]`)
 	require.Contains(t, string(raw), `location = "northamerica-northeast2-docker.pkg.dev/gcp-hcp-commons-dev/gcp-hcp-quay/openshift-release-dev"`)
 }
