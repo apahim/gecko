@@ -63,6 +63,10 @@ repository root.
 
 - Identify the owning Go module and read the closest applicable nested
   `AGENTS.md`, if one exists.
+- The per-module `go.mod` files keep directory `replace` directives for
+  atomic cross-module changes and carry real `require` versions of the
+  published sibling modules. Do not remove the replaces; see "Go modules" in
+  `README.md` for the publication and consumption protocol.
 - Read `TESTING.md` when changing behavior or tests.
 - Inspect the closest existing implementation before introducing a new pattern.
 - Determine which layers are affected: private API, generated public API,
