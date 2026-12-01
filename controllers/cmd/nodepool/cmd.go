@@ -16,6 +16,7 @@ import (
 // NewCommand returns the nodepool subcommand.
 func NewCommand(rf *setup.RootFlags) *cobra.Command {
 	var iamEnforcement bool
+	var devGARQuayRepository string
 	cmd := &cobra.Command{
 		Use:   "nodepool",
 		Short: "Run the nodepool controller",
@@ -38,7 +39,8 @@ func NewCommand(rf *setup.RootFlags) *cobra.Command {
 
 			rec := nodepool.New(t, log, mgr.GetClient()).
 				WithIAMDispatchEnforcement(iamEnforcement).
-				WithCatalogReader(mgr.GetAPIReader())
+				WithCatalogReader(mgr.GetAPIReader()).
+				WithDevGARQuayRepository(devGARQuayRepository)
 
 			if err := ctrl.NewControllerManagedBy(mgr).
 				For(&privatev1.NodePool{}).
@@ -52,6 +54,7 @@ func NewCommand(rf *setup.RootFlags) *cobra.Command {
 	}
 
 	cmd.Flags().BoolVar(&iamEnforcement, "iam-dispatch-enforcement", false, "Gate new installation and upgrade dispatch on the IAM dispatch predicate (staged activation; receipts and requirements views are maintained even while disabled)")
+	cmd.Flags().StringVar(&devGARQuayRepository, "dev-gar-quay-repository", "", "Dev only: mirror quay.io/openshift-release-dev on workers through the specified GAR repository")
 
 	return cmd
 }

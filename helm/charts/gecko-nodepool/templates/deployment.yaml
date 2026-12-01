@@ -46,6 +46,9 @@ spec:
             - --log-format={{ .Values.logFormat }}
             - --workers={{ .Values.workers }}
             - --iam-dispatch-enforcement={{ .Values.iamDispatchEnforcement }}
+            {{- with .Values.devGARQuayRepository }}
+            - --dev-gar-quay-repository={{ . }}
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       {{- with .Values.nodeSelector }}
