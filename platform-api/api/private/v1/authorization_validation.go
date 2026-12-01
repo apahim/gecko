@@ -88,9 +88,12 @@ type ValidatorDeps struct {
 	// ValidateClusterRelease reports whether the Version catalog offers a
 	// release version in a channel group. It receives the effective channel
 	// group (empty spec values already defaulted).
-	ValidateClusterRelease    func(context.Context, string, string) error
-	WIFConfigTemplate         func(context.Context, string) (*WIFConfigTemplate, error)
-	AllowIAMApplicationWrites bool
+	ValidateClusterRelease func(context.Context, string, string) error
+	// ValidateClusterCreateRelease adds the deployment's creation policy to the
+	// catalog check. Updates keep using ValidateClusterRelease.
+	ValidateClusterCreateRelease func(context.Context, string, string) error
+	WIFConfigTemplate            func(context.Context, string) (*WIFConfigTemplate, error)
+	AllowIAMApplicationWrites    bool
 }
 
 var validatorDeps struct {

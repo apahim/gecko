@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/openshift-online/gecko/orlop/pkg/apiserver/storage/memory"
 	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	runtimeschema "k8s.io/apimachinery/pkg/runtime/schema"
@@ -123,7 +125,7 @@ func TestClusterReleaseCatalogAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	privatev1.SetValidatorDeps(privatev1.ValidatorDeps{ValidateClusterRelease: releaseValidator.Validate})
+	privatev1.SetValidatorDeps(privatev1.ValidatorDeps{ValidateClusterRelease: releaseValidator.Validate, ValidateClusterCreateRelease: releaseValidator.ValidateCreate})
 	t.Cleanup(func() { privatev1.SetValidatorDeps(privatev1.ValidatorDeps{}) })
 
 	server, err := apiserver.New(apiserver.Options{
@@ -169,11 +171,12 @@ func TestClusterReleaseCatalogAdmission(t *testing.T) {
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}}
 
-	createBody := func(version string) []byte {
+	createBody := func(name, version string) []byte {
 		body, err := json.Marshal(map[string]interface{}{
-			"metadata": map[string]string{"name": "new-cluster"},
+			"metadata": map[string]string{"name": name},
 			"spec": map[string]interface{}{
-				"release": map[string]string{"version": version, "channelGroup": "stable"},
+				"release":    map[string]string{"version": version, "channelGroup": "stable"},
+				"networking": map[string]interface{}{},
 				"platform": map[string]interface{}{
 					"type": "GCP",
 					"gcp": map[string]interface{}{
@@ -195,37 +198,42 @@ func TestClusterReleaseCatalogAdmission(t *testing.T) {
 		}
 		return body
 	}
-	for _, tc := range []struct {
+	for i, tc := range []struct {
 		name, version string
-		status        int
+		allowExact    bool
 		wantBody      string
 	}{
-		{name: "create rejects missing version", version: "4.99.999", status: http.StatusUnprocessableEntity, wantBody: "version 4.99.999 is not present in the Version catalog"},
-		{name: "create accepts published version", version: "4.22.14", status: http.StatusCreated},
+		{name: "production rejects patch", version: "4.22.14", wantBody: "must be major.minor"},
+		{name: "production accepts minor", version: "4.22"},
+		{name: "production rejects unavailable minor", version: "4.99", wantBody: "no version in stream 4.99"},
+		{name: "development accepts patch", version: "4.22.14", allowExact: true},
+		{name: "development rejects unavailable patch", version: "4.99.999", allowExact: true, wantBody: "version 4.99.999 is not present"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			request, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
-				privateBaseURL+"/apis/gcp.managed.openshift.io/v1/namespaces/customer-project/clusters", bytes.NewReader(createBody(tc.version)))
-			if err != nil {
-				t.Fatal(err)
-			}
-			request.Header.Set("Content-Type", "application/json")
-			response, err := privateClient.Do(request)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer response.Body.Close()
-			data, err := io.ReadAll(response.Body)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if response.StatusCode != tc.status {
-				t.Fatalf("HTTP status=%d, want %d: %s", response.StatusCode, tc.status, data)
-			}
-			if tc.wantBody != "" && !strings.Contains(string(data), tc.wantBody) {
-				t.Fatalf("expected catalog rejection %q: %s", tc.wantBody, data)
-			}
-		})
+		for _, surface := range []struct {
+			name, baseURL string
+			client        *http.Client
+			rejection     int
+		}{
+			{name: "private", baseURL: privateBaseURL, client: privateClient, rejection: http.StatusUnprocessableEntity},
+			{name: "public", baseURL: publicBaseURL, client: client, rejection: http.StatusBadRequest},
+		} {
+			t.Run(tc.name+"/"+surface.name, func(t *testing.T) {
+				releaseValidator.featureFlags = fakeBooleanFeatureFlagEvaluator{value: tc.allowExact}
+				name := fmt.Sprintf("new-cluster-%d-%s", i, surface.name)
+				wantStatus := http.StatusCreated
+				if tc.wantBody != "" {
+					wantStatus = surface.rejection
+				}
+				assertClusterCreateResponse(t, surface.client,
+					surface.baseURL+"/apis/gcp.managed.openshift.io/v1/namespaces/customer-project/clusters",
+					createBody(name, tc.version), wantStatus, tc.wantBody)
+				if tc.wantBody != "" {
+					if _, err := clusterStore.Get(t.Context(), "customer-project", name); !apierrors.IsNotFound(err) {
+						t.Fatalf("rejected create persisted cluster: %v", err)
+					}
+				}
+			})
+		}
 	}
 
 	patchBody, err := json.Marshal(map[string]interface{}{"spec": map[string]interface{}{"release": map[string]string{"version": "4.22.16"}}})
@@ -272,5 +280,65 @@ func TestClusterReleaseCatalogAdmission(t *testing.T) {
 	}
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("published upgrade status=%d, want %d: %s", response.StatusCode, http.StatusOK, data)
+	}
+}
+
+func TestClusterCreateVersionPolicy(t *testing.T) {
+	scheme := getPrivateScheme()
+	gvk := privatev1.GroupVersion.WithKind("Version")
+	versions := memory.NewMemoryStore(apiserver.GroupKindResourceType(gvk.GroupKind()), scheme, gvk)
+	for _, version := range []*privatev1.Version{newReleaseValidationVersion("5.0.14", "stable"), newReleaseValidationVersion("5.1.0-ec.3", "candidate")} {
+		if err := versions.Create(t.Context(), version); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name, version, group, want string
+		evaluator                  booleanFeatureFlagEvaluator
+	}{
+		{name: "production minor", version: "5.0", group: "stable"},
+		{name: "production patch", version: "5.0.14", group: "stable", want: "must be major.minor"},
+		{name: "production prerelease", version: "5.1.0-ec.3", group: "candidate", want: "must be major.minor"},
+		{name: "development patch", version: "5.0.14", group: "stable", evaluator: fakeBooleanFeatureFlagEvaluator{value: true}},
+		{name: "test prerelease", version: "5.1.0-ec.3", group: "candidate", evaluator: fakeBooleanFeatureFlagEvaluator{value: true}},
+		{name: "development channel still validated", version: "5.1.0-ec.3", group: "stable", evaluator: fakeBooleanFeatureFlagEvaluator{value: true}, want: "not published"},
+		{name: "flag error fails closed", version: "5.0.14", group: "stable", evaluator: fakeBooleanFeatureFlagEvaluator{value: true, err: errors.New("provider unavailable")}, want: "must be major.minor"},
+		{name: "minor works during flag outage", version: "5.0", group: "stable", evaluator: fakeBooleanFeatureFlagEvaluator{err: errors.New("provider unavailable")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			validator := &clusterReleaseValidator{versions: versions, scheme: scheme, featureFlags: tc.evaluator}
+			err := validator.ValidateCreate(t.Context(), tc.version, tc.group)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error=%v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func assertClusterCreateResponse(t *testing.T, client *http.Client, url string, body []byte, wantStatus int, wantBody string) {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != wantStatus {
+		t.Fatalf("HTTP status=%d, want %d: %s", response.StatusCode, wantStatus, data)
+	}
+	if wantBody != "" && !strings.Contains(string(data), wantBody) {
+		t.Fatalf("expected rejection %q: %s", wantBody, data)
 	}
 }

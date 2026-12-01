@@ -42,13 +42,27 @@ func (c *Cluster) ValidateCreate(ctx context.Context) error {
 	if err := c.validateIngressEmail(); err != nil {
 		return err
 	}
-	if err := c.validateReleaseCatalog(ctx); err != nil {
+	if err := c.validateCreateRelease(ctx); err != nil {
 		return err
 	}
 	if err := c.validateIAM(ctx, nil); err != nil {
 		return err
 	}
 	return c.validateMaintenanceConfig(true)
+}
+
+// validateCreateRelease applies the server-controlled create policy. Standalone
+// callers without the create callback retain their existing catalog validation.
+func (c *Cluster) validateCreateRelease(ctx context.Context) error {
+	validate := getValidatorDeps().ValidateClusterCreateRelease
+	if validate == nil {
+		return c.validateReleaseCatalog(ctx)
+	}
+	group := c.Spec.Release.ChannelGroup
+	if group == "" {
+		group = defaultReleaseChannelGroup
+	}
+	return validate(ctx, c.Spec.Release.Version, group)
 }
 
 // defaultReleaseChannelGroup mirrors the controller-side default for Clusters

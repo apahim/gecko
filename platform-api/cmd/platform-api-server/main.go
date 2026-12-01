@@ -219,13 +219,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to create IAM catalog validator: %v", err)
 	}
+	releaseValidator.featureFlags = featureFlagEvaluator
 	privatev1.SetValidatorDeps(privatev1.ValidatorDeps{
-		RoleExists:                stores.RoleExists,
-		PlatformRoleExists:        stores.PlatformRoleExists,
-		ValidateNodePoolUpgrade:   upgradeValidator.Validate,
-		ValidateClusterRelease:    releaseValidator.Validate,
-		WIFConfigTemplate:         templateLookup,
-		AllowIAMApplicationWrites: allowIAMApplications,
+		ValidateClusterCreateRelease: releaseValidator.ValidateCreate,
+		RoleExists:                   stores.RoleExists,
+		PlatformRoleExists:           stores.PlatformRoleExists,
+		ValidateNodePoolUpgrade:      upgradeValidator.Validate,
+		ValidateClusterRelease:       releaseValidator.Validate,
+		WIFConfigTemplate:            templateLookup,
+		AllowIAMApplicationWrites:    allowIAMApplications,
 	})
 
 	publicResources := getPublicResources()

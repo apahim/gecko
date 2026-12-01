@@ -423,10 +423,11 @@ type GCPResourceLabel struct {
 // ClusterReleaseSpec defines the target OCP release version.
 // The version-resolution adapter resolves Version+ChannelGroup to a release image pullspec.
 type ClusterReleaseSpec struct {
-	// version is the desired OpenShift release. A major.minor value (for example,
-	// 4.23) selects the newest eligible patch in the selected channel. Cluster
-	// requests are normalized to a complete version before upgrade approval.
-	// Complete semantic versions, including prereleases, are also accepted.
+	// version is the desired OpenShift release. For new production clusters,
+	// specify major.minor (for example, 5.0); the platform selects and manages
+	// the control-plane patch version. Development and test environments may
+	// also allow complete semantic versions, including prereleases, at creation.
+	// Upgrade requests may use a minor stream or a complete semantic version.
 	// The running version is reported in status, independently of this target.
 	//
 
@@ -434,7 +435,7 @@ type ClusterReleaseSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:XValidation:rule=`self.matches('^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?)?$')`,message="version must be major.minor or a complete semantic version without a leading v (e.g., 4.23, 4.23.9 or 5.0.0-ec.6)"
-	// +example="4.14.9"
+	// +example="5.0"
 	Version string `json:"version"`
 
 	// channelGroup selects a platform-managed Channel used to choose and resolve
