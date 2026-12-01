@@ -1,5 +1,5 @@
 # Static SPA served by a UBI nginx. Build context must be the repo root (gecko/).
-FROM registry.access.redhat.com/ubi9/ubi-minimal:9.9-1795198179
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.9-1796101129
 
 LABEL name="gecko-marketplace-signup-frontend" \
       com.redhat.component="gecko-marketplace-signup-frontend" \
