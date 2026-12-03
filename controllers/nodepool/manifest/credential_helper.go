@@ -18,10 +18,7 @@ var credentialHelper []byte
 
 var garRepositoryName = regexp.MustCompile(`^projects/([a-z0-9-]+)/locations/([a-z0-9-]+)/repositories/([a-z0-9._-]+)$`)
 
-// Temporary default for testing. Regional deployments must supply their own repository.
-const defaultGARQuayRepository = "projects/gcp-hcp-commons-dev/locations/northamerica-northeast2/repositories/gcp-hcp-quay"
-
-// credentialHelperConfig installs and configures the worker's GAR credential helper.
+// credentialHelperConfig installs the worker helper and configures it when a GAR repository is selected.
 func credentialHelperConfig(namespace, nodePoolName, garQuayRepository string) (*corev1.ConfigMap, error) {
 	mirrorFiles, err := garMirrorFiles(garQuayRepository)
 	if err != nil {
@@ -71,7 +68,7 @@ func workerFile(path string, mode int, contents []byte) map[string]any {
 
 func garMirrorFiles(repository string) ([]map[string]any, error) {
 	if repository == "" {
-		repository = defaultGARQuayRepository
+		return nil, nil
 	}
 	parts := garRepositoryName.FindStringSubmatch(repository)
 	if parts == nil {

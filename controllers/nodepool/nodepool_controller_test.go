@@ -2,8 +2,10 @@ package nodepool
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/openshift-online/gecko/controllers/util/logger"
 	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -738,6 +741,56 @@ func TestSetWaitingNPConditionsPreservesUpgradeStatus(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Test cases – happy path and condition-driven requeue
 // ---------------------------------------------------------------------------
+
+func TestReconcile_WorkerGARRepository(t *testing.T) {
+	tr := mock.New()
+	r, _ := buildReconciler(t, testNodePool("4.16.0"), testCluster(true, true), tr, nil, nil, nil)
+	r.WithGARQuayRepository("projects/test-region-project/locations/us-central1/repositories/test-quay")
+
+	_, err := r.Reconcile(context.Background(), npReq("cluster-test", "np-test"))
+	require.NoError(t, err)
+	require.Len(t, tr.ApplyCalls, 1)
+
+	var configMap corev1.ConfigMap
+	require.Len(t, tr.ApplyCalls[0].Manifests, 2)
+	require.NoError(t, json.Unmarshal(tr.ApplyCalls[0].Manifests[1], &configMap))
+	require.Equal(t, "ConfigMap", configMap.Kind)
+
+	var mc struct {
+		Spec struct {
+			Config struct {
+				Storage struct {
+					Files []struct {
+						Path     string `json:"path"`
+						Contents struct {
+							Source string `json:"source"`
+						} `json:"contents"`
+					} `json:"files"`
+				} `json:"storage"`
+			} `json:"config"`
+		} `json:"spec"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(configMap.Data["config"]), &mc))
+	for _, file := range mc.Spec.Config.Storage.Files {
+		if file.Path == "/etc/containers/registries.conf.d/95-gar-quay.conf" {
+			raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(file.Contents.Source, "data:;base64,"))
+			require.NoError(t, err)
+			require.Contains(t, string(raw), `location = "us-central1-docker.pkg.dev/test-region-project/test-quay/openshift-release-dev"`)
+			return
+		}
+	}
+	t.Fatal("dispatched ConfigMap is missing the GAR mirror configuration")
+}
+
+func TestReconcile_InvalidGARRepositoryDoesNotDispatch(t *testing.T) {
+	tr := mock.New()
+	r, _ := buildReconciler(t, testNodePool("4.16.0"), testCluster(true, true), tr, nil, nil, nil)
+	r.WithGARQuayRepository("us-central1-docker.pkg.dev/test-region-project/test-quay")
+
+	_, err := r.Reconcile(context.Background(), npReq("cluster-test", "np-test"))
+	require.ErrorContains(t, err, "GAR repository must be projects/PROJECT/locations/LOCATION/repositories/REPOSITORY")
+	require.Empty(t, tr.ApplyCalls)
+}
 
 func TestReconcile_HappyPath(t *testing.T) {
 	np := testNodePool("4.16.0")

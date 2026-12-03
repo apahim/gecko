@@ -133,6 +133,7 @@ func TestBuild_WorkerGARConfig(t *testing.T) {
 		ClusterName:        "cl",
 		GCPRegion:          "us-central1",
 		ReleaseImage:       "quay.io/openshift-release-dev/ocp-release:4.16.0-x86_64",
+		GARQuayRepository:  "projects/test-region-project/locations/us-central1/repositories/test-quay",
 	}
 
 	manifests, err := Build(input)
@@ -170,5 +171,36 @@ func TestBuild_WorkerGARConfig(t *testing.T) {
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(mirror["contents"].(map[string]any)["source"].(string), "data:;base64,"))
 	require.NoError(t, err)
 	require.Contains(t, string(raw), `credential-helpers = ["containers-auth.json", "gar-quay"]`)
-	require.Contains(t, string(raw), `location = "northamerica-northeast2-docker.pkg.dev/gcp-hcp-commons-dev/gcp-hcp-quay/openshift-release-dev"`)
+	require.Contains(t, string(raw), "blocked = true")
+	require.Contains(t, string(raw), `location = "us-central1-docker.pkg.dev/test-region-project/test-quay/openshift-release-dev"`)
+
+	wrapper, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(files[2].(map[string]any)["contents"].(map[string]any)["source"].(string), "data:;base64,"))
+	require.NoError(t, err)
+	require.Contains(t, string(wrapper), `if [ "$registry" != "us-central1-docker.pkg.dev" ]; then`)
+}
+
+func TestCredentialHelperConfig_NoRepository(t *testing.T) {
+	configMap, err := credentialHelperConfig("clusters-cid", "np-count", "")
+	require.NoError(t, err)
+
+	var config struct {
+		Spec struct {
+			Config struct {
+				Storage struct {
+					Files []struct {
+						Path string `json:"path"`
+					} `json:"files"`
+				} `json:"storage"`
+			} `json:"config"`
+		} `json:"spec"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(configMap.Data["config"]), &config))
+	require.Len(t, config.Spec.Config.Storage.Files, 1)
+	require.Equal(t, "/usr/local/bin/docker-credential-gcp", config.Spec.Config.Storage.Files[0].Path)
+}
+
+func TestBuild_InvalidGARRepository(t *testing.T) {
+	manifests, err := Build(Input{GARQuayRepository: "us-central1-docker.pkg.dev/test-region-project/test-quay"})
+	require.ErrorContains(t, err, "GAR repository must be projects/PROJECT/locations/LOCATION/repositories/REPOSITORY")
+	require.Empty(t, manifests)
 }

@@ -34,7 +34,7 @@ type Input struct {
 	DiskType           string // default: "pd-ssd"
 	ReleaseImage       string
 
-	GARQuayRepository string // overrides the temporary default GAR destination
+	GARQuayRepository string // empty leaves the credential helper installed but inactive
 }
 
 // Build constructs raw JSON for the NodePool and its worker configuration.

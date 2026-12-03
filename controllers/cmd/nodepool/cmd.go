@@ -54,7 +54,7 @@ func NewCommand(rf *setup.RootFlags) *cobra.Command {
 	}
 
 	cmd.Flags().BoolVar(&iamEnforcement, "iam-dispatch-enforcement", false, "Gate new installation and upgrade dispatch on the IAM dispatch predicate (staged activation; receipts and requirements views are maintained even while disabled)")
-	cmd.Flags().StringVar(&garQuayRepository, "gar-quay-repository", "", "Full GAR repository resource name for worker Quay mirrors; overrides the temporary test destination")
+	cmd.Flags().StringVar(&garQuayRepository, "gar-quay-repository", "", "Full GAR repository resource name for worker Quay mirrors; empty leaves mirroring inactive")
 
 	return cmd
 }
