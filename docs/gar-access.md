@@ -5,7 +5,7 @@
 Connector (KCC) applies the declaration to Google Cloud.
 
 Grant reconciliation is asynchronous: it does not gate Cluster or NodePool
-provisioning, change readiness, or pause running workers. Early provisioning can
+provisioning or pause running workers. Early provisioning can
 encounter downstream image-pull/bootstrap failures while access is pending. No
 service accounts, credential helpers, or image mirrors are created.
 
@@ -57,12 +57,12 @@ repository to the regional KCC Google service account:
 - `artifactregistry.repositories.setIamPolicy`
 
 No customer `compute.projects.get` or `iam.serviceAccounts.get` grant is required.
-GAR has Cluster read/watch and namespace-scoped IAMPolicyMember RBAC, but no Cluster
-status writes. NodePool has no KCC access and consumes no GAR configuration.
+The grant controller patches `clusters/status` to report grant readiness.
+NodePool has no KCC access and consumes no GAR configuration.
 
 ## Deferred NodePool gate
 
-An opt-in NodePool provisioning gate is separate follow-up work in
+A first-dispatch NodePool gate is separate follow-up work in
 [GCP-1394](https://redhat.atlassian.net/browse/GCP-1394). It is not included here:
 there are no GAR gate flags, Helm settings, or readiness checks in NodePool.
 
@@ -104,8 +104,10 @@ is an accepted shared-dev limitation, not cross-deployment ownership coordinatio
 
 KCC owns reconciliation status. Declaration existence is not proof of success:
 inspect `Ready=True` and ensure `status.observedGeneration` matches
-`metadata.generation`. Status is available through the regional Kubernetes API,
-not Gecko's public Cluster status. An authenticated pull must verify effective access.
+`metadata.generation`. The private Gecko Cluster condition
+`GarReaderGrantAvailable` reports the last KCC observation: `True` with
+`grantVerified`, or `False` with `grantPending` (not ready) or `grantFailure`
+(unable to check). It does not verify image pulls.
 KCC readiness can remain stale after external IAM changes until its next
 reconciliation, and IAM propagation can lag a successful reconciliation.
 

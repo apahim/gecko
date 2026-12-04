@@ -15,6 +15,7 @@ import (
 	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -79,7 +80,7 @@ func controllerGrant(config Config, cluster *privatev1.Cluster) *unstructured.Un
 	return policy
 }
 
-func controllerReconciler(t *testing.T, reader client.Reader, kcc client.Client, config Config) *Reconciler {
+func controllerReconciler(t *testing.T, reader client.Client, kcc client.Client, config Config) *Reconciler {
 	t.Helper()
 	log, err := logger.NewLogger(logger.Config{Level: "info", Format: logger.FormatText, Writer: io.Discard})
 	require.NoError(t, err)
@@ -94,6 +95,18 @@ func controllerPolicies(t *testing.T, kcc client.Client) []unstructured.Unstruct
 	list.SetGroupVersionKind(NewPolicyMember().GroupVersionKind().GroupVersion().WithKind("IAMPolicyMemberList"))
 	require.NoError(t, kcc.List(context.Background(), list))
 	return list.Items
+}
+
+func requireClusterGrantCondition(t *testing.T, reader client.Reader, cluster *privatev1.Cluster, status metav1.ConditionStatus, reason, message string) {
+	t.Helper()
+	var stored privatev1.Cluster
+	require.NoError(t, reader.Get(t.Context(), client.ObjectKeyFromObject(cluster), &stored))
+	condition := meta.FindStatusCondition(stored.Status.Conditions, "GarReaderGrantAvailable")
+	require.NotNil(t, condition)
+	require.Equal(t, status, condition.Status)
+	require.Equal(t, reason, condition.Reason)
+	require.Equal(t, message, condition.Message)
+	require.Equal(t, cluster.Generation, condition.ObservedGeneration)
 }
 
 func TestReconcilerRejectsMissingConfigurationAndProject(t *testing.T) {
@@ -113,6 +126,7 @@ func TestReconcileCreatesSharedGrantForExistingClusters(t *testing.T) {
 	config := controllerConfig()
 	first := controllerCluster("customer-project", "cluster-z", "123456789")
 	second := controllerCluster("customer-project", "cluster-a", "123456789")
+	first.Generation, second.Generation = 2, 3
 	reader, kcc := controllerReader(first, second), controllerKCC()
 	rec := controllerReconciler(t, reader, kcc, config)
 	request := reconcile.Request{NamespacedName: client.ObjectKey{Namespace: first.Namespace}}
@@ -120,6 +134,10 @@ func TestReconcileCreatesSharedGrantForExistingClusters(t *testing.T) {
 	result, err := rec.Reconcile(ctx, request)
 	require.NoError(t, err)
 	require.Equal(t, retryPending, result.RequeueAfter)
+	for _, cluster := range []*privatev1.Cluster{first, second} {
+		requireClusterGrantCondition(t, reader, cluster, metav1.ConditionFalse, "grantPending",
+			"Waiting for access to platform images in Artifact Registry")
+	}
 	policies := controllerPolicies(t, kcc)
 	require.Len(t, policies, 1, "existing Clusters without NodePools must share one grant")
 	policy := &policies[0]
@@ -144,10 +162,26 @@ func TestReconcileCreatesSharedGrantForExistingClusters(t *testing.T) {
 	before := policy.DeepCopy()
 	result, err = controllerReconciler(t, reader, kcc, config).Reconcile(ctx, request)
 	require.NoError(t, err)
-	require.Equal(t, reconcile.Result{}, result)
+	require.Equal(t, refreshGrant, result.RequeueAfter)
 	policies = controllerPolicies(t, kcc)
 	require.Len(t, policies, 1)
 	require.Equal(t, before.Object, policies[0].Object)
+
+	// The fake doesn't assign a generation when Gecko creates the grant.
+	policy = &policies[0]
+	policy.SetGeneration(1)
+	require.NoError(t, kcc.Update(ctx, policy))
+	policy.Object["status"] = map[string]interface{}{
+		"observedGeneration": int64(1),
+		"conditions":         []interface{}{map[string]interface{}{"type": "Ready", "status": "True"}},
+	}
+	require.NoError(t, kcc.Status().Update(ctx, policy))
+	_, err = rec.Reconcile(ctx, request)
+	require.NoError(t, err)
+	for _, cluster := range []*privatev1.Cluster{first, second} {
+		requireClusterGrantCondition(t, reader, cluster, metav1.ConditionTrue, "grantVerified",
+			"Config Connector reports the Artifact Registry Reader grant ready")
+	}
 }
 
 func TestReconcileSeparatesCustomerProjectsAndRepositories(t *testing.T) {
@@ -397,7 +431,7 @@ func TestReconcilePreservesKCCStatusAndUnownedMetadata(t *testing.T) {
 	result, err := controllerReconciler(t, reader, kcc, config).Reconcile(ctx,
 		reconcile.Request{NamespacedName: client.ObjectKey{Namespace: cluster.Namespace}})
 	require.NoError(t, err, "KCC failure must not turn grant declaration reconciliation into a provisioning gate")
-	require.Equal(t, reconcile.Result{}, result)
+	require.Equal(t, refreshGrant, result.RequeueAfter)
 	stored := NewPolicyMember()
 	require.NoError(t, kcc.Get(ctx, client.ObjectKeyFromObject(policy), stored))
 	require.Equal(t, status, stored.Object["status"])
@@ -832,6 +866,9 @@ func TestReconcileRetriesAPIFailures(t *testing.T) {
 			config := controllerConfig()
 			cluster := controllerCluster("customer-project", "cluster", "123")
 			reader, kcc := controllerReader(), controllerKCC()
+			if test.operation == "grant-get" {
+				cluster.Generation = 2
+			}
 			if test.consumer {
 				require.NoError(t, reader.Create(ctx, cluster))
 			}
@@ -889,6 +926,10 @@ func TestReconcileRetriesAPIFailures(t *testing.T) {
 			request := reconcile.Request{NamespacedName: client.ObjectKey{Namespace: cluster.Namespace}}
 			_, err := controllerReconciler(t, guardedReader, guardedKCC, config).Reconcile(ctx, request)
 			require.ErrorIs(t, err, apiErr)
+			if test.operation == "grant-get" {
+				requireClusterGrantCondition(t, reader, cluster, metav1.ConditionFalse, "grantFailure",
+					"Unable to verify Artifact Registry access")
+			}
 			if test.operation == "cluster-list" {
 				require.Equal(t, before, controllerPolicies(t, kcc), "inventory errors must prevent legacy metadata cleanup")
 			}
