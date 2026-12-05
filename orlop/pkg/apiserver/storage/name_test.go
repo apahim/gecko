@@ -25,11 +25,13 @@ func TestGenerateName(t *testing.T) {
 	t.Run("generates distinct names", func(t *testing.T) {
 		seen := make(map[string]bool)
 		for range 100 {
-			name := GenerateName("prefix-")
-			if seen[name] {
-				t.Fatalf("duplicate name generated: %q", name)
-			}
-			seen[name] = true
+			seen[GenerateName("prefix-")] = true
+		}
+		// 100 draws from 16^5 suffixes collide ~0.005 times on average;
+		// require a bound that random collisions are extremely unlikely
+		// to reach but a broken (constant) suffix does.
+		if len(seen) < 90 {
+			t.Fatalf("expected at least 90 distinct names, got %d", len(seen))
 		}
 	})
 }
