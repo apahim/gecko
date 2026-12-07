@@ -1,15 +1,9 @@
 package garaccess
 
 import (
-	"context"
-
-	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
-
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const grantDeleting = "GrantDeleting"
@@ -19,24 +13,11 @@ const grantDeleting = "GrantDeleting"
 type Readiness struct {
 	Status metav1.ConditionStatus
 	Reason string
-	Key    client.ObjectKey
-}
-
-// CheckGrant reads the expected declaration using the regional Kubernetes API.
-func CheckGrant(ctx context.Context, reader client.Reader, config Config, cluster *privatev1.Cluster) Readiness {
-	member, err := customerPrincipalSet(cluster)
-	if err != nil {
-		return Readiness{Status: metav1.ConditionUnknown, Reason: "InvalidProjectIdentity"}
-	}
-	desired := desiredGrant(config, cluster.Namespace, member)
-	existing := NewPolicyMember()
-	err = reader.Get(ctx, client.ObjectKeyFromObject(desired), existing)
-	return observeGrant(existing, desired, err)
 }
 
 func observeGrant(existing, desired *unstructured.Unstructured, readErr error) Readiness {
 	result := func(status metav1.ConditionStatus, reason string) Readiness {
-		return Readiness{Status: status, Reason: reason, Key: client.ObjectKeyFromObject(desired)}
+		return Readiness{Status: status, Reason: reason}
 	}
 	switch {
 	case apierrors.IsNotFound(readErr):

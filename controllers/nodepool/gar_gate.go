@@ -11,8 +11,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -21,15 +19,9 @@ const (
 	dispatchHistoryUnavailable = "DispatchHistoryUnavailable"
 )
 
-// WithGARReader configures the direct regional KCC reader and grant identity.
-func (r *Reconciler) WithGARReader(reader client.Reader, config garaccess.Config) *Reconciler {
-	r.garReader, r.garConfig = reader, config
-	return r
-}
-
 // checkGAR returns no observation when a NodePool does not need a grant check.
 func (r *Reconciler) checkGAR(ctx context.Context, np *privatev1.NodePool, cluster *privatev1.Cluster, log logger.Logger) (*garaccess.Readiness, error) {
-	if r.garReader == nil || np.Status.Version != "" {
+	if np.Status.Version != "" {
 		return nil, nil
 	}
 	if receipt := dispatchedReceipt(np.Status.IAMDispatch); receipt != nil &&
@@ -51,8 +43,21 @@ func (r *Reconciler) checkGAR(ctx context.Context, np *privatev1.NodePool, clust
 		return nil, nil
 	}
 
-	grant := garaccess.CheckGrant(ctx, r.garReader, r.garConfig, cluster)
-	log.Debugf(ctx, "nodepool %s: %s (%s)", np.Name, grant.Reason, grant.Key)
+	// The parent condition is the last observation published by gar-access.
+	condition := meta.FindStatusCondition(cluster.Status.Conditions, garaccess.GrantAvailableCondition)
+	grant := garaccess.Readiness{Status: metav1.ConditionFalse}
+	switch {
+	case condition == nil:
+		grant.Reason = "ClusterGrantConditionMissing"
+	case condition.ObservedGeneration <= 0 || condition.ObservedGeneration != cluster.Generation:
+		grant.Reason = "ClusterGrantConditionStale"
+	default:
+		grant.Status, grant.Reason = condition.Status, condition.Reason
+		if condition.Status == metav1.ConditionFalse && condition.Reason == garaccess.GrantFailureReason {
+			grant.Status = metav1.ConditionUnknown
+		}
+	}
+	log.Debugf(ctx, "nodepool %s: Cluster %s GAR grant check: %s", np.Name, cluster.Name, grant.Reason)
 	return &grant, nil
 }
 

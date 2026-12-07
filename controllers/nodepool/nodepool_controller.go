@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/openshift-online/gecko/controllers/client/transport"
-	"github.com/openshift-online/gecko/controllers/garaccess"
 	"github.com/openshift-online/gecko/controllers/nodepool/manifest"
 	"github.com/openshift-online/gecko/controllers/util/catalog"
 	"github.com/openshift-online/gecko/controllers/util/constants"
@@ -44,8 +43,6 @@ type Reconciler struct {
 	// evaluated from a stale informer cache at a dispatch boundary; it falls
 	// back to the cached client when not configured.
 	iamCatalogReader client.Reader
-	garReader        client.Reader
-	garConfig        garaccess.Config
 }
 
 // New creates a new nodepool Reconciler.
@@ -259,7 +256,7 @@ func (r *Reconciler) waitForInstallation(ctx context.Context, np *privatev1.Node
 		return wait("VersionMismatch", msg)
 	}
 
-	// Gate: the GAR Reader grant must be ready before first dispatch.
+	// Gate: the parent Cluster must report GAR Reader readiness before first dispatch.
 	grant, err := r.checkGAR(ctx, np, cluster, log)
 	if err != nil {
 		return reconcile.Result{}, false, err

@@ -14,10 +14,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+const (
+	// GrantAvailableCondition is the condition that reports GAR Reader readiness.
+	GrantAvailableCondition = "GarReaderGrantAvailable"
+	// GrantFailureReason means Gecko could not determine grant readiness.
+	GrantFailureReason = "grantFailure"
+)
+
 // Condition reports whether readiness was confirmed, without implying an image pull.
 func (o Readiness) Condition(generation int64) metav1.Condition {
 	condition := metav1.Condition{
-		Type:               "GarReaderGrantAvailable",
+		Type:               GrantAvailableCondition,
 		Status:             metav1.ConditionFalse,
 		ObservedGeneration: generation,
 	}
@@ -30,7 +37,7 @@ func (o Readiness) Condition(generation int64) metav1.Condition {
 		condition.Reason = "grantPending"
 		condition.Message = "Waiting for access to platform images in Artifact Registry"
 	default:
-		condition.Reason = "grantFailure"
+		condition.Reason = GrantFailureReason
 		condition.Message = "Unable to verify Artifact Registry access"
 	}
 	return condition
