@@ -14,9 +14,11 @@ import (
 )
 
 const (
-	garGrantPending            = "GARReaderGrantPending"
-	garGrantCheckFailed        = "GARReaderGrantCheckFailed"
-	dispatchHistoryUnavailable = "DispatchHistoryUnavailable"
+	garGrantPending              = "GARReaderGrantPending"
+	garGrantCheckFailed          = "GARReaderGrantCheckFailed"
+	dispatchHistoryUnavailable   = "DispatchHistoryUnavailable"
+	clusterGrantConditionMissing = "ClusterGrantConditionMissing"
+	clusterGrantConditionStale   = "ClusterGrantConditionStale"
 )
 
 // checkGAR returns no observation when a NodePool does not need a grant check.
@@ -36,7 +38,7 @@ func (r *Reconciler) checkGAR(ctx context.Context, np *privatev1.NodePool, clust
 	// A pending receipt isn't proof of dispatch, but a persisted ApplyDesire is.
 	history, err := r.transport.GetDeleteStatus(ctx, cluster.Status.PlacementResult.ManagementClusterName, groupKey)
 	if err != nil {
-		log.Debugf(ctx, "nodepool %s: %s", np.Name, dispatchHistoryUnavailable)
+		log.Warnf(ctx, "nodepool %s: dispatch history unavailable: %v", np.Name, err)
 		return &garaccess.Readiness{Status: metav1.ConditionUnknown, Reason: dispatchHistoryUnavailable}, nil //nolint:nilerr // Persist the waiting condition before retrying.
 	}
 	if history.ApplyDesiresCount > 0 {
@@ -48,9 +50,9 @@ func (r *Reconciler) checkGAR(ctx context.Context, np *privatev1.NodePool, clust
 	grant := garaccess.Readiness{Status: metav1.ConditionFalse}
 	switch {
 	case condition == nil:
-		grant.Reason = "ClusterGrantConditionMissing"
+		grant.Reason = clusterGrantConditionMissing
 	case condition.ObservedGeneration <= 0 || condition.ObservedGeneration != cluster.Generation:
-		grant.Reason = "ClusterGrantConditionStale"
+		grant.Reason = clusterGrantConditionStale
 	default:
 		grant.Status, grant.Reason = condition.Status, condition.Reason
 		if condition.Status == metav1.ConditionFalse && condition.Reason == garaccess.GrantFailureReason {

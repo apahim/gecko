@@ -493,13 +493,29 @@ func TestReconcile_GARClusterCondition(t *testing.T) {
 		name          string
 		clusterGrant  *metav1.Condition
 		alreadySent   bool
+		historyErr    bool
 		waitReason    string
+		waitMessage   string
 		wantCondition string
 	}{
 		{name: "missing", waitReason: "GARReaderGrantPending", wantCondition: "grantPending"},
 		{name: "stale", clusterGrant: &metav1.Condition{Status: metav1.ConditionTrue, ObservedGeneration: 1}, waitReason: "GARReaderGrantPending", wantCondition: "grantPending"},
 		{name: "pending", clusterGrant: &metav1.Condition{Status: metav1.ConditionFalse, Reason: "grantPending", ObservedGeneration: 2}, waitReason: "GARReaderGrantPending", wantCondition: "grantPending"},
 		{name: "failed", clusterGrant: &metav1.Condition{Status: metav1.ConditionFalse, Reason: "grantFailure", ObservedGeneration: 2}, waitReason: "GARReaderGrantCheckFailed", wantCondition: "grantFailure"},
+		{
+			name:          "unknown cluster grant status",
+			clusterGrant:  &metav1.Condition{Status: metav1.ConditionUnknown, Reason: "InvalidProjectIdentity", ObservedGeneration: 2},
+			waitReason:    "GARReaderGrantCheckFailed",
+			waitMessage:   "Unable to verify Artifact Registry access",
+			wantCondition: "grantFailure",
+		},
+		{
+			name:         "dispatch history unavailable despite a ready grant",
+			clusterGrant: &metav1.Condition{Status: metav1.ConditionTrue, Reason: "grantVerified", ObservedGeneration: 2},
+			historyErr:   true,
+			waitReason:   "GARReaderGrantCheckFailed",
+			waitMessage:  "Unable to determine whether the NodePool has already been dispatched",
+		},
 		{name: "ready", clusterGrant: &metav1.Condition{Status: metav1.ConditionTrue, Reason: "grantVerified", ObservedGeneration: 2}, wantCondition: "grantVerified"},
 		{name: "already dispatched without an acknowledgement", alreadySent: true},
 	} {
@@ -519,7 +535,14 @@ func TestReconcile_GARClusterCondition(t *testing.T) {
 				key := mustNodePoolGroupKey(np.Namespace, np.Spec.ClusterID, np.Name)
 				tr.DeleteStatusOverrides["mc-us-c1/"+key] = &transport.DeleteStatus{ApplyDesiresCount: 1}
 			}
-			r, store := buildReconciler(t, np, cluster, tr, nil, nil, nil)
+			var transportClient transport.Client = tr
+			if tc.historyErr {
+				transportClient = &errTransport{
+					deleteStatusErr: fmt.Errorf("dispatch history unavailable"),
+					applyErr:        fmt.Errorf("must not dispatch when history is unavailable"),
+				}
+			}
+			r, store := buildReconciler(t, np, cluster, transportClient, nil, nil, nil)
 			result, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
 			require.NoError(t, err)
 			recorded, ok := store.statusWriter.captured.(*privatev1.NodePool)
@@ -531,6 +554,13 @@ func TestReconcile_GARClusterCondition(t *testing.T) {
 				available := meta.FindStatusCondition(recorded.Status.Conditions, "NodePoolAvailable")
 				require.NotNil(t, available)
 				require.Equal(t, tc.waitReason, available.Reason)
+				if tc.waitMessage != "" {
+					require.Equal(t, tc.waitMessage, available.Message)
+				}
+				if tc.historyErr {
+					require.Nil(t, grant, "a transport error must not be recorded as a GAR observation")
+					return
+				}
 				require.NotNil(t, grant)
 				require.Equal(t, metav1.ConditionFalse, grant.Status)
 			} else {

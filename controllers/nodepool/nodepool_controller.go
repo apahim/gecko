@@ -258,6 +258,10 @@ func (r *Reconciler) waitForInstallation(ctx context.Context, np *privatev1.Node
 	if grant == nil {
 		return reconcile.Result{}, false, nil
 	}
+	if grant.Reason == dispatchHistoryUnavailable {
+		result, err := wait(garGrantCheckFailed, "Unable to determine whether the NodePool has already been dispatched")
+		return result, true, err
+	}
 	condition := grant.Condition(np.Generation)
 	changed := meta.SetStatusCondition(&np.Status.Conditions, condition)
 	waiting := condition.Status != metav1.ConditionTrue
@@ -265,9 +269,10 @@ func (r *Reconciler) waitForInstallation(ctx context.Context, np *privatev1.Node
 		reason, message := garGrantPending, condition.Message
 		if grant.Status == metav1.ConditionUnknown {
 			reason = garGrantCheckFailed
-			if grant.Reason == dispatchHistoryUnavailable {
-				message = "Unable to determine whether the NodePool has already been dispatched"
-			}
+		} else if grant.Reason == clusterGrantConditionMissing {
+			message = "Cluster has not reported Artifact Registry access status yet"
+		} else if grant.Reason == clusterGrantConditionStale {
+			message = "Cluster Artifact Registry access status is out of date"
 		}
 		changed = setWaitingNPConditions(np, reason, message) || changed
 	}
