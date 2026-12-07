@@ -249,6 +249,44 @@ func (r *Reconciler) waitForInstallation(ctx context.Context, np *privatev1.Node
 		result, err := wait("VersionMismatch", msg)
 		return result, true, err
 	}
+
+	// Gate: the parent Cluster must report GAR Reader readiness before first dispatch.
+	grant, err := r.checkGAR(ctx, np, cluster, log)
+	if err != nil {
+		return reconcile.Result{}, false, err
+	}
+	if grant == nil {
+		return reconcile.Result{}, false, nil
+	}
+	if grant.Reason == dispatchHistoryUnavailable {
+		result, err := wait(garGrantCheckFailed, "Unable to determine whether the NodePool has already been dispatched")
+		return result, true, err
+	}
+	condition := grant.Condition(np.Generation)
+	changed := meta.SetStatusCondition(&np.Status.Conditions, condition)
+	waiting := condition.Status != metav1.ConditionTrue
+	if waiting {
+		reason, message := garGrantPending, condition.Message
+		if grant.Status == metav1.ConditionUnknown {
+			reason = garGrantCheckFailed
+		} else if grant.Reason == clusterGrantConditionMissing {
+			message = "Cluster has not reported Artifact Registry access status yet"
+		} else if grant.Reason == clusterGrantConditionStale {
+			message = "Cluster Artifact Registry access status is out of date"
+		}
+		changed = setWaitingNPConditions(np, reason, message) || changed
+	}
+	if changed {
+		if err := r.client.Status().Update(ctx, np); err != nil {
+			if !apierrors.IsConflict(err) {
+				return reconcile.Result{}, true, fmt.Errorf("nodepool reconciler: update nodepool status: %w", err)
+			}
+			waiting = true
+		}
+	}
+	if waiting {
+		return reconcile.Result{RequeueAfter: requeuePending}, true, nil
+	}
 	return reconcile.Result{}, false, nil
 }
 
@@ -554,10 +592,14 @@ func (r *Reconciler) iamGate(np *privatev1.NodePool, evaluation *catalog.Dispatc
 func (r *Reconciler) acknowledgeDispatch(ctx context.Context, np *privatev1.NodePool, cluster *privatev1.Cluster, upgrading bool, submitted *metav1.Condition, evaluation *catalog.DispatchEvaluation) error {
 	needAck := (upgrading && submitted.Status != metav1.ConditionTrue) ||
 		(evaluation.Intent != nil && !evaluation.Intent.MatchesReceipt(dispatchedReceipt(np.Status.IAMDispatch), string(np.UID), string(cluster.UID)))
-	if !needAck {
+	waitingForInstallation := hasInstallationWaitStatus(np)
+	if !needAck && !waitingForInstallation {
 		return nil
 	}
 	before := np.DeepCopy()
+	if waitingForInstallation {
+		setWaitingNPConditions(np, "DispatchPending", "Waiting for NodePool provisioning status")
+	}
 	if upgrading && submitted.Status != metav1.ConditionTrue {
 		meta.SetStatusCondition(&np.Status.Conditions, metav1.Condition{
 			Type: privatev1.NodePoolUpgradeSubmitted, Status: metav1.ConditionTrue,
@@ -570,6 +612,19 @@ func (r *Reconciler) acknowledgeDispatch(ctx context.Context, np *privatev1.Node
 	}
 	privatev1.SyncNodePoolIAMRequirements(np, cluster)
 	return r.client.Status().Patch(ctx, np, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
+func hasInstallationWaitStatus(np *privatev1.NodePool) bool {
+	condition := meta.FindStatusCondition(np.Status.Conditions, "NodePoolAvailable")
+	if condition == nil || condition.Status != metav1.ConditionUnknown {
+		return false
+	}
+	switch condition.Reason {
+	case "PlacementNotReady", "VersionResolutionNotReady", "VersionMismatch", garGrantPending, garGrantCheckFailed:
+		return true
+	default:
+		return false
+	}
 }
 
 // setIAMPermissionsCondition records the dispatcher-owned installation-target

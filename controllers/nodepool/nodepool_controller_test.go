@@ -11,6 +11,7 @@ import (
 
 	"github.com/openshift-online/gecko/controllers/client/transport"
 	"github.com/openshift-online/gecko/controllers/client/transport/mock"
+	"github.com/openshift-online/gecko/controllers/garaccess"
 	"github.com/openshift-online/gecko/controllers/util/constants"
 	"github.com/openshift-online/gecko/controllers/util/logger"
 	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
@@ -233,6 +234,8 @@ func testNodePool(vrVersion string) *privatev1.NodePool {
 	np.SetName("np-test")
 	np.SetNamespace("cluster-test")
 	np.SetFinalizers([]string{constants.FinalizerNodePool})
+	// Tests unrelated to GAR start with its successful check already recorded.
+	meta.SetStatusCondition(&np.Status.Conditions, garaccess.Readiness{Status: metav1.ConditionTrue}.Condition(np.Generation))
 	np.Spec = privatev1.NodePoolSpec{
 		ClusterID: "cluster-test",
 		Platform: privatev1.NodePoolPlatformSpec{
@@ -255,12 +258,13 @@ func testNodePool(vrVersion string) *privatev1.NodePool {
 	return np
 }
 
-// testCluster creates a Cluster with placement and optionally the HC Available condition.
+// testCluster creates a GAR-ready Cluster with optional placement and HC availability.
 func testCluster(placementReady, hcAvailable bool) *privatev1.Cluster {
 	c := &privatev1.Cluster{}
 	c.SetName("cluster-test")
 	c.SetNamespace("hyperfleet")
 	c.SetUID(types.UID("550e8400-e29b-41d4-a716-446655440000"))
+	c.SetGeneration(1)
 	c.Spec = privatev1.ClusterSpec{
 		SafeName: privatev1.DefaultSafeName("cluster-test", c.UID),
 		Platform: privatev1.ClusterPlatformSpec{
@@ -282,6 +286,7 @@ func testCluster(placementReady, hcAvailable bool) *privatev1.Cluster {
 			{Type: "HostedClusterAvailable", Status: metav1.ConditionTrue, Reason: "Available"},
 		}
 	}
+	meta.SetStatusCondition(&c.Status.Conditions, garaccess.Readiness{Status: metav1.ConditionTrue}.Condition(c.Generation))
 	return c
 }
 
@@ -481,6 +486,132 @@ func TestReconcile_VRVersionMismatch_StatusUpdateError(t *testing.T) {
 	_, err := r.Reconcile(context.Background(), npReq("cluster-test", "np-test"))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "update nodepool status")
+}
+
+func TestReconcile_GARClusterCondition(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		clusterGrant  *metav1.Condition
+		alreadySent   bool
+		historyErr    bool
+		changeRelease bool
+		waitReason    string
+		waitMessage   string
+		wantCondition string
+	}{
+		{name: "missing", waitReason: "GARReaderGrantPending", wantCondition: "grantPending"},
+		{name: "stale", clusterGrant: &metav1.Condition{Status: metav1.ConditionTrue, ObservedGeneration: 1}, waitReason: "GARReaderGrantPending", wantCondition: "grantPending"},
+		{name: "pending", clusterGrant: &metav1.Condition{Status: metav1.ConditionFalse, Reason: "grantPending", ObservedGeneration: 2}, waitReason: "GARReaderGrantPending", wantCondition: "grantPending"},
+		{
+			name:          "release changes while waiting on GAR",
+			clusterGrant:  &metav1.Condition{Status: metav1.ConditionFalse, Reason: "grantPending", ObservedGeneration: 2},
+			changeRelease: true,
+			waitReason:    "GARReaderGrantPending",
+			wantCondition: "grantPending",
+		},
+		{name: "failed", clusterGrant: &metav1.Condition{Status: metav1.ConditionFalse, Reason: "grantFailure", ObservedGeneration: 2}, waitReason: "GARReaderGrantCheckFailed", wantCondition: "grantFailure"},
+		{
+			name:          "unknown cluster grant status",
+			clusterGrant:  &metav1.Condition{Status: metav1.ConditionUnknown, Reason: "InvalidProjectIdentity", ObservedGeneration: 2},
+			waitReason:    "GARReaderGrantCheckFailed",
+			waitMessage:   "Unable to verify Artifact Registry access",
+			wantCondition: "grantFailure",
+		},
+		{
+			name:         "dispatch history unavailable despite a ready grant",
+			clusterGrant: &metav1.Condition{Status: metav1.ConditionTrue, Reason: "grantVerified", ObservedGeneration: 2},
+			historyErr:   true,
+			waitReason:   "GARReaderGrantCheckFailed",
+			waitMessage:  "Unable to determine whether the NodePool has already been dispatched",
+		},
+		{name: "ready", clusterGrant: &metav1.Condition{Status: metav1.ConditionTrue, Reason: "grantVerified", ObservedGeneration: 2}, wantCondition: "grantVerified"},
+		{name: "already dispatched without an acknowledgement", alreadySent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			np, cluster := testNodePool("4.16.0"), testCluster(true, true)
+			np.Generation, cluster.Generation = 3, 2
+			meta.RemoveStatusCondition(&np.Status.Conditions, "GarReaderGrantAvailable")
+			meta.RemoveStatusCondition(&cluster.Status.Conditions, "GarReaderGrantAvailable")
+			if tc.clusterGrant != nil {
+				condition := *tc.clusterGrant
+				condition.Type = "GarReaderGrantAvailable"
+				meta.SetStatusCondition(&cluster.Status.Conditions, condition)
+			}
+
+			tr := mock.New()
+			if tc.alreadySent {
+				key := mustNodePoolGroupKey(np.Namespace, np.Spec.ClusterID, np.Name)
+				tr.DeleteStatusOverrides["mc-us-c1/"+key] = &transport.DeleteStatus{ApplyDesiresCount: 1}
+			}
+			var transportClient transport.Client = tr
+			if tc.historyErr {
+				transportClient = &errTransport{
+					deleteStatusErr: fmt.Errorf("dispatch history unavailable"),
+					applyErr:        fmt.Errorf("must not dispatch when history is unavailable"),
+				}
+			}
+			r, store := buildReconciler(t, np, cluster, transportClient, nil, nil, nil)
+			result, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+			require.NoError(t, err)
+			recorded, ok := store.statusWriter.captured.(*privatev1.NodePool)
+			require.True(t, ok, "expected a NodePool status write")
+			grant := meta.FindStatusCondition(recorded.Status.Conditions, "GarReaderGrantAvailable")
+			if tc.waitReason != "" {
+				require.Empty(t, tr.ApplyCalls)
+				require.Equal(t, requeuePending, result.RequeueAfter)
+				available := meta.FindStatusCondition(recorded.Status.Conditions, "NodePoolAvailable")
+				require.NotNil(t, available)
+				require.Equal(t, tc.waitReason, available.Reason)
+				if tc.waitMessage != "" {
+					require.Equal(t, tc.waitMessage, available.Message)
+				}
+				if tc.historyErr {
+					require.Nil(t, grant, "a transport error must not be recorded as a GAR observation")
+					return
+				}
+				require.NotNil(t, grant)
+				require.Equal(t, metav1.ConditionFalse, grant.Status)
+			} else {
+				require.Len(t, tr.ApplyCalls, 1)
+				if tc.alreadySent {
+					require.Nil(t, grant)
+					return
+				}
+				require.NotNil(t, grant)
+				require.Equal(t, metav1.ConditionTrue, grant.Status)
+			}
+			require.Equal(t, tc.wantCondition, grant.Reason)
+			require.Equal(t, np.Generation, grant.ObservedGeneration)
+
+			if tc.name == "pending" || tc.changeRelease {
+				persistCapturedNPStatus(t, store)
+				np.ResourceVersion = "1"
+				if tc.changeRelease {
+					np.Generation++
+					np.Spec.Release.Version = "4.16.1"
+					_, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+					require.NoError(t, err)
+					require.Empty(t, tr.ApplyCalls)
+					persistCapturedNPStatus(t, store)
+					available := meta.FindStatusCondition(np.Status.Conditions, "NodePoolAvailable")
+					require.NotNil(t, available)
+					require.Equal(t, "VersionMismatch", available.Reason)
+
+					np.Status.VersionResolution.ReleaseVersion = np.Spec.Release.Version
+					np.Status.VersionResolution.ReleaseImage = "quay.io/openshift-release-dev/ocp-release:4.16.1-x86_64"
+				}
+				meta.SetStatusCondition(&cluster.Status.Conditions, garaccess.Readiness{Status: metav1.ConditionTrue}.Condition(cluster.Generation))
+				key := mustNodePoolGroupKey(np.Namespace, np.Spec.ClusterID, np.Name)
+				tr.StatusOverrides["mc-us-c1/"+key] = &transport.Status{Stale: true}
+
+				_, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+				require.NoError(t, err)
+				require.Len(t, tr.ApplyCalls, 1)
+				require.NoError(t, store.statusWriter.patchErr)
+				require.Contains(t, string(store.statusWriter.patchData), `"reason":"DispatchPending"`)
+			}
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------

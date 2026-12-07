@@ -11,6 +11,7 @@ import (
 
 	"github.com/openshift-online/gecko/controllers/client/transport"
 	"github.com/openshift-online/gecko/controllers/client/transport/mock"
+	"github.com/openshift-online/gecko/controllers/garaccess"
 	installer "github.com/openshift-online/gecko/controllers/nodepool"
 	"github.com/openshift-online/gecko/controllers/nodepoolvrresolution"
 	"github.com/openshift-online/gecko/controllers/util/constants"
@@ -37,10 +38,12 @@ func pipelineObjects() (*privatev1.NodePool, *privatev1.Cluster, *privatev1.Vers
 	pool.Spec.Platform = privatev1.NodePoolPlatformSpec{Type: "GCP", GCP: &privatev1.GCPNodePoolPlatform{MachineType: "n2-standard-4", Zone: "us-central1-a", Subnet: "workers"}}
 	pool.Status.VersionResolution = &privatev1.VersionResolutionResult{ReleaseVersion: "4.22.14", ChannelGroup: "stable", ReleaseImage: "old-image"}
 	cluster.UID = types.UID("test-cluster-uid")
+	cluster.Generation = 1
 	cluster.Spec.SafeName = cluster.Name
 	cluster.Spec.Platform = privatev1.ClusterPlatformSpec{Type: "GCP", GCP: &privatev1.GCPClusterPlatform{ProjectID: "test-project", Region: "us-central1", Subnet: "workers"}}
 	cluster.Status.PlacementResult = &privatev1.PlacementResult{ManagementClusterName: "test-mc"}
 	meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{Type: "HostedClusterAvailable", Status: metav1.ConditionTrue, Reason: "AsExpected"})
+	meta.SetStatusCondition(&cluster.Status.Conditions, garaccess.Readiness{Status: metav1.ConditionTrue}.Condition(cluster.Generation))
 	release.Spec.ReleaseImage = "target-image"
 	return pool, cluster, release
 }
