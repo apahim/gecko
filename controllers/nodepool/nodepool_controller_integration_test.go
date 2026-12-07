@@ -90,7 +90,16 @@ func TestIntegration_NodePool_ApplyAndStatusReadback(t *testing.T) {
 	result, err := r.Reconcile(ctx, npReq(np.Spec.ClusterID, np.Name))
 	require.NoError(t, err)
 	require.Equal(t, 15*time.Second, result.RequeueAfter)
-	require.False(t, storeClient.statusWriter.called)
+	initial, ok := storeClient.statusWriter.captured.(*privatev1.NodePool)
+	require.True(t, ok, "expected the GAR condition to be recorded before dispatch")
+	grant := meta.FindStatusCondition(initial.Status.Conditions, "GarReaderGrantAvailable")
+	require.NotNil(t, grant)
+	require.Equal(t, metav1.ConditionTrue, grant.Status)
+	require.Equal(t, "grantVerified", grant.Reason)
+	require.Equal(t, np.Generation, grant.ObservedGeneration)
+	require.Nil(t, meta.FindStatusCondition(initial.Status.Conditions, "NodePoolResourcesApplied"), "stale feedback must not establish apply status")
+	require.Nil(t, meta.FindStatusCondition(initial.Status.Conditions, "NodePoolAvailable"), "stale feedback must not establish availability")
+	persistCapturedNPStatus(t, storeClient)
 
 	expectedTarget := kubeapplier.ResourceReference{
 		Group:     "hypershift.openshift.io",
@@ -229,6 +238,7 @@ func TestIntegration_NodePool_ApplyAndStatusReadback(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	storeClient.statusWriter.called = false
 	result, err = r.Reconcile(ctx, npReq(np.Spec.ClusterID, np.Name))
 	require.NoError(t, err)
 	require.Equal(t, 5*time.Minute, result.RequeueAfter)

@@ -37,7 +37,7 @@ func (r *Reconciler) checkGAR(ctx context.Context, np *privatev1.NodePool, clust
 	history, err := r.transport.GetDeleteStatus(ctx, cluster.Status.PlacementResult.ManagementClusterName, groupKey)
 	if err != nil {
 		log.Debugf(ctx, "nodepool %s: %s", np.Name, dispatchHistoryUnavailable)
-		return &garaccess.Readiness{Status: metav1.ConditionUnknown, Reason: dispatchHistoryUnavailable}, nil
+		return &garaccess.Readiness{Status: metav1.ConditionUnknown, Reason: dispatchHistoryUnavailable}, nil //nolint:nilerr // Persist the waiting condition before retrying.
 	}
 	if history.ApplyDesiresCount > 0 {
 		return nil, nil
