@@ -7,7 +7,7 @@ require (
 	cloud.google.com/go/secretmanager v1.25.0
 	github.com/go-logr/logr v1.4.4
 	github.com/openshift-online/gecko/platform-api v0.1.1
-	github.com/openshift-online/kube-applier-gcp v0.0.0-20261201155817-b8764e2b4b04
+	github.com/openshift-online/kube-applier-gcp v0.0.0-20261205002545-4c54f9f02bd3
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.12.1
 	go.opentelemetry.io/otel/trace v1.47.0
