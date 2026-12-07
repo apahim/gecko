@@ -217,34 +217,27 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 // reconciling so scaling and fresh health feedback are not blocked. It
 // returns the waiting result when the request must requeue.
 func (r *Reconciler) waitForInstallation(ctx context.Context, np *privatev1.NodePool, cluster *privatev1.Cluster, log logger.Logger) (reconcile.Result, bool, error) {
-	finish := func(waiting, changed bool) (reconcile.Result, bool, error) {
-		if changed {
-			if err := r.client.Status().Update(ctx, np); err != nil {
-				if !apierrors.IsConflict(err) {
-					return reconcile.Result{}, true, fmt.Errorf("nodepool reconciler: update nodepool status: %w", err)
-				}
-				waiting = true
+	wait := func(reason, message string) (reconcile.Result, error) {
+		if setWaitingNPConditions(np, reason, message) {
+			if err := r.client.Status().Update(ctx, np); err != nil && !apierrors.IsConflict(err) {
+				return reconcile.Result{}, fmt.Errorf("nodepool reconciler: update nodepool status: %w", err)
 			}
 		}
-		if waiting {
-			return reconcile.Result{RequeueAfter: requeuePending}, true, nil
-		}
-		return reconcile.Result{}, false, nil
-	}
-	wait := func(reason, message string) (reconcile.Result, bool, error) {
-		return finish(true, setWaitingNPConditions(np, reason, message))
+		return reconcile.Result{RequeueAfter: requeuePending}, nil
 	}
 
 	// Gate: cluster placement must be ready.
 	if cluster.Status.PlacementResult == nil || cluster.Status.PlacementResult.ManagementClusterName == "" {
 		log.Infof(ctx, "placement not ready for nodepool %s, requeueing after %s", np.Name, requeuePending)
-		return wait("PlacementNotReady", "Waiting for cluster placement to select a management cluster")
+		result, err := wait("PlacementNotReady", "Waiting for cluster placement to select a management cluster")
+		return result, true, err
 	}
 
 	// Gate: nodepool VR must be ready.
 	if np.Status.VersionResolution == nil || np.Status.VersionResolution.ReleaseVersion == "" {
 		log.Infof(ctx, "nodepool VR not ready for nodepool %s, requeueing after %s", np.Name, requeuePending)
-		return wait("VersionResolutionNotReady", "Waiting for nodepool version resolution")
+		result, err := wait("VersionResolutionNotReady", "Waiting for nodepool version resolution")
+		return result, true, err
 	}
 
 	// Gate: VR must match the release currently permitted for installation.
@@ -253,7 +246,8 @@ func (r *Reconciler) waitForInstallation(ctx context.Context, np *privatev1.Node
 			np.Status.VersionResolution.ReleaseVersion, version, requeuePending)
 		msg := fmt.Sprintf("VR version %q does not match spec version %q",
 			np.Status.VersionResolution.ReleaseVersion, version)
-		return wait("VersionMismatch", msg)
+		result, err := wait("VersionMismatch", msg)
+		return result, true, err
 	}
 
 	// Gate: the parent Cluster must report GAR Reader readiness before first dispatch.
@@ -277,7 +271,18 @@ func (r *Reconciler) waitForInstallation(ctx context.Context, np *privatev1.Node
 		}
 		changed = setWaitingNPConditions(np, reason, message) || changed
 	}
-	return finish(waiting, changed)
+	if changed {
+		if err := r.client.Status().Update(ctx, np); err != nil {
+			if !apierrors.IsConflict(err) {
+				return reconcile.Result{}, true, fmt.Errorf("nodepool reconciler: update nodepool status: %w", err)
+			}
+			waiting = true
+		}
+	}
+	if waiting {
+		return reconcile.Result{RequeueAfter: requeuePending}, true, nil
+	}
+	return reconcile.Result{}, false, nil
 }
 
 // reportStatus writes the observed conditions with the public IAM
@@ -329,9 +334,9 @@ func (r *Reconciler) handleDeletion(ctx context.Context, np *privatev1.NodePool,
 		return reconcile.Result{}, nil
 	}
 
-	// Probe the placed group even if the first Apply was interrupted before
-	// Gecko could record status. Never consult KCC during deletion.
+	// Only call transport.Delete if resources were applied to an MC.
 	if clusterFound &&
+		meta.FindStatusCondition(np.Status.Conditions, "NodePoolResourcesApplied") != nil &&
 		cluster.Status.PlacementResult != nil && cluster.Status.PlacementResult.ManagementClusterName != "" {
 		mcName := cluster.Status.PlacementResult.ManagementClusterName
 
@@ -381,10 +386,8 @@ func (r *Reconciler) handleDeletion(ctx context.Context, np *privatev1.NodePool,
 		// All DeleteDesires successful — cleanup before removing finalizer.
 		log.Infof(ctx, "nodepool reconciler: deletion complete for nodepool %s, cleaning up %d DeleteDesires",
 			np.Name, deleteStatus.TotalCount)
-		if deleteStatus.TotalCount > 0 {
-			if err := r.transport.CleanupDeleteDesires(ctx, mcName, groupKey); err != nil {
-				return reconcile.Result{}, fmt.Errorf("nodepool reconciler: cleanup delete desires: %w", err)
-			}
+		if err := r.transport.CleanupDeleteDesires(ctx, mcName, groupKey); err != nil {
+			return reconcile.Result{}, fmt.Errorf("nodepool reconciler: cleanup delete desires: %w", err)
 		}
 	} else {
 		log.Infof(ctx, "nodepool reconciler: parent cluster not available for nodepool %s, skipping transport cleanup", np.Name)
@@ -590,7 +593,7 @@ func (r *Reconciler) acknowledgeDispatch(ctx context.Context, np *privatev1.Node
 	}
 	before := np.DeepCopy()
 	if waitingOnGAR {
-		setWaitingNPConditions(np, "DispatchPending", "Waiting for the management cluster to report NodePool status")
+		setWaitingNPConditions(np, "DispatchPending", "Waiting for NodePool provisioning status")
 	}
 	if upgrading && submitted.Status != metav1.ConditionTrue {
 		meta.SetStatusCondition(&np.Status.Conditions, metav1.Condition{
