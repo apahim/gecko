@@ -62,8 +62,3 @@ func (r *Reconciler) checkGAR(ctx context.Context, np *privatev1.NodePool, clust
 	log.Debugf(ctx, "nodepool %s: Cluster %s GAR grant check: %s", np.Name, cluster.Name, grant.Reason)
 	return &grant, nil
 }
-
-func isWaitingOnGAR(np *privatev1.NodePool) bool {
-	condition := meta.FindStatusCondition(np.Status.Conditions, "NodePoolAvailable")
-	return condition != nil && (condition.Reason == garGrantPending || condition.Reason == garGrantCheckFailed)
-}

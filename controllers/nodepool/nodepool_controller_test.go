@@ -494,6 +494,7 @@ func TestReconcile_GARClusterCondition(t *testing.T) {
 		clusterGrant  *metav1.Condition
 		alreadySent   bool
 		historyErr    bool
+		changeRelease bool
 		waitReason    string
 		waitMessage   string
 		wantCondition string
@@ -501,6 +502,13 @@ func TestReconcile_GARClusterCondition(t *testing.T) {
 		{name: "missing", waitReason: "GARReaderGrantPending", wantCondition: "grantPending"},
 		{name: "stale", clusterGrant: &metav1.Condition{Status: metav1.ConditionTrue, ObservedGeneration: 1}, waitReason: "GARReaderGrantPending", wantCondition: "grantPending"},
 		{name: "pending", clusterGrant: &metav1.Condition{Status: metav1.ConditionFalse, Reason: "grantPending", ObservedGeneration: 2}, waitReason: "GARReaderGrantPending", wantCondition: "grantPending"},
+		{
+			name:          "release changes while waiting on GAR",
+			clusterGrant:  &metav1.Condition{Status: metav1.ConditionFalse, Reason: "grantPending", ObservedGeneration: 2},
+			changeRelease: true,
+			waitReason:    "GARReaderGrantPending",
+			wantCondition: "grantPending",
+		},
 		{name: "failed", clusterGrant: &metav1.Condition{Status: metav1.ConditionFalse, Reason: "grantFailure", ObservedGeneration: 2}, waitReason: "GARReaderGrantCheckFailed", wantCondition: "grantFailure"},
 		{
 			name:          "unknown cluster grant status",
@@ -575,9 +583,23 @@ func TestReconcile_GARClusterCondition(t *testing.T) {
 			require.Equal(t, tc.wantCondition, grant.Reason)
 			require.Equal(t, np.Generation, grant.ObservedGeneration)
 
-			if tc.name == "pending" {
+			if tc.name == "pending" || tc.changeRelease {
 				persistCapturedNPStatus(t, store)
 				np.ResourceVersion = "1"
+				if tc.changeRelease {
+					np.Generation++
+					np.Spec.Release.Version = "4.16.1"
+					_, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+					require.NoError(t, err)
+					require.Empty(t, tr.ApplyCalls)
+					persistCapturedNPStatus(t, store)
+					available := meta.FindStatusCondition(np.Status.Conditions, "NodePoolAvailable")
+					require.NotNil(t, available)
+					require.Equal(t, "VersionMismatch", available.Reason)
+
+					np.Status.VersionResolution.ReleaseVersion = np.Spec.Release.Version
+					np.Status.VersionResolution.ReleaseImage = "quay.io/openshift-release-dev/ocp-release:4.16.1-x86_64"
+				}
 				meta.SetStatusCondition(&cluster.Status.Conditions, garaccess.Readiness{Status: metav1.ConditionTrue}.Condition(cluster.Generation))
 				key := mustNodePoolGroupKey(np.Namespace, np.Spec.ClusterID, np.Name)
 				tr.StatusOverrides["mc-us-c1/"+key] = &transport.Status{Stale: true}

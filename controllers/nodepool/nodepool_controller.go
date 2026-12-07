@@ -592,12 +592,12 @@ func (r *Reconciler) iamGate(np *privatev1.NodePool, evaluation *catalog.Dispatc
 func (r *Reconciler) acknowledgeDispatch(ctx context.Context, np *privatev1.NodePool, cluster *privatev1.Cluster, upgrading bool, submitted *metav1.Condition, evaluation *catalog.DispatchEvaluation) error {
 	needAck := (upgrading && submitted.Status != metav1.ConditionTrue) ||
 		(evaluation.Intent != nil && !evaluation.Intent.MatchesReceipt(dispatchedReceipt(np.Status.IAMDispatch), string(np.UID), string(cluster.UID)))
-	waitingOnGAR := isWaitingOnGAR(np)
-	if !needAck && !waitingOnGAR {
+	waitingForInstallation := hasInstallationWaitStatus(np)
+	if !needAck && !waitingForInstallation {
 		return nil
 	}
 	before := np.DeepCopy()
-	if waitingOnGAR {
+	if waitingForInstallation {
 		setWaitingNPConditions(np, "DispatchPending", "Waiting for NodePool provisioning status")
 	}
 	if upgrading && submitted.Status != metav1.ConditionTrue {
@@ -612,6 +612,19 @@ func (r *Reconciler) acknowledgeDispatch(ctx context.Context, np *privatev1.Node
 	}
 	privatev1.SyncNodePoolIAMRequirements(np, cluster)
 	return r.client.Status().Patch(ctx, np, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
+func hasInstallationWaitStatus(np *privatev1.NodePool) bool {
+	condition := meta.FindStatusCondition(np.Status.Conditions, "NodePoolAvailable")
+	if condition == nil || condition.Status != metav1.ConditionUnknown {
+		return false
+	}
+	switch condition.Reason {
+	case "PlacementNotReady", "VersionResolutionNotReady", "VersionMismatch", garGrantPending, garGrantCheckFailed:
+		return true
+	default:
+		return false
+	}
 }
 
 // setIAMPermissionsCondition records the dispatcher-owned installation-target
