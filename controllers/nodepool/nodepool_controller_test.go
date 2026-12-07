@@ -544,6 +544,20 @@ func TestReconcile_GARClusterCondition(t *testing.T) {
 			}
 			require.Equal(t, tc.wantCondition, grant.Reason)
 			require.Equal(t, np.Generation, grant.ObservedGeneration)
+
+			if tc.name == "pending" {
+				persistCapturedNPStatus(t, store)
+				np.ResourceVersion = "1"
+				meta.SetStatusCondition(&cluster.Status.Conditions, garaccess.Readiness{Status: metav1.ConditionTrue}.Condition(cluster.Generation))
+				key := mustNodePoolGroupKey(np.Namespace, np.Spec.ClusterID, np.Name)
+				tr.StatusOverrides["mc-us-c1/"+key] = &transport.Status{Stale: true}
+
+				_, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+				require.NoError(t, err)
+				require.Len(t, tr.ApplyCalls, 1)
+				require.NoError(t, store.statusWriter.patchErr)
+				require.Contains(t, string(store.statusWriter.patchData), `"reason":"DispatchPending"`)
+			}
 		})
 	}
 }
