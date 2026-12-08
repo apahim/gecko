@@ -11,9 +11,12 @@ package firestore_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/firestore"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,7 +24,69 @@ import (
 	"github.com/openshift-online/gecko/controllers/client/transport"
 	fstransport "github.com/openshift-online/gecko/controllers/client/transport/firestore"
 	"github.com/openshift-online/gecko/controllers/util/logger"
+	"github.com/openshift-online/kube-applier-gcp/pkg/api/kubeapplier"
 )
+
+// zeroDesireWrites is the full series set of a bound controller with no writes.
+func zeroDesireWrites() map[string]float64 {
+	return map[string]float64{
+		"apply/success": 0, "apply/error": 0,
+		"read/success": 0, "read/error": 0,
+		"delete/success": 0, "delete/error": 0,
+	}
+}
+
+// newMetricsClient builds a metrics-bound transport client on the emulator.
+func newMetricsClient(t *testing.T, controller string) (*fstransport.Client, *prometheus.Registry) {
+	t.Helper()
+	log, err := logger.NewLogger(logger.DefaultConfig())
+	require.NoError(t, err)
+	reg := prometheus.NewRegistry()
+	c := fstransport.New(log, emulatorOpts(t)...).WithMetrics(fstransport.NewMetrics(reg), controller)
+	t.Cleanup(c.Close)
+	return c, reg
+}
+
+// unnamedConfigMap is a manifest that parseManifest rejects with
+// "parse manifest: missing metadata.name".
+func unnamedConfigMap(t *testing.T) []byte {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"namespace": "clusters-cluster-abc"},
+	})
+	require.NoError(t, err)
+	return raw
+}
+
+// seedDesirePairs writes n ApplyDesire + ReadDesire pairs for groupKey into the
+// specs database of project and returns after the writes are flushed.
+func seedDesirePairs(ctx context.Context, t *testing.T, project, groupKey string, n int) {
+	t.Helper()
+	specsClient, err := firestore.NewClientWithDatabase(ctx, project, "specs", emulatorOpts(t)...)
+	require.NoError(t, err)
+	closeFirestoreClient(t, specsClient)
+
+	batch := specsClient.BulkWriter(ctx)
+	for i := range n {
+		name := fmt.Sprintf("resource-%d", i)
+		docID := fmt.Sprintf("seed-%d", i)
+
+		ad := specsApplyDesire(groupKey, name)
+		_, err := batch.Set(specsClient.Collection("applydesires").Doc(docID), ad)
+		require.NoError(t, err)
+
+		rd := kubeapplier.ReadDesire{Spec: kubeapplier.ReadDesireSpec{
+			ManagementCluster: testMCName,
+			GroupKey:          groupKey,
+			TargetItem:        ad.Spec.TargetItem,
+		}}
+		_, err = batch.Set(specsClient.Collection("readdesires").Doc(docID), rd)
+		require.NoError(t, err)
+	}
+	batch.Flush()
+}
 
 // desireWrites returns gecko_desire_writes_total for controller keyed by
 // "desire_kind/result".
@@ -111,4 +176,112 @@ func TestIntegration_ApplyMetrics_CountsEachDesireDocument(t *testing.T) {
 	assert.InDelta(t, 0, got["apply/error"], 0)
 	assert.InDelta(t, 0, got["read/error"], 0)
 	assert.Equal(t, uint64(2), desireWriteObservations(t, reg, fstransport.ControllerHC))
+}
+
+func TestIntegration_ObserveMetrics_CountsReadDocuments(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	c, reg := newMetricsClient(t, fstransport.ControllerNodePool)
+	project := uniqueIntegrationProject("metrics-observe")
+	groupKey, err := transport.ClusterGroupKey("test-ns", "metrics-observe")
+	require.NoError(t, err)
+
+	second := spannerEtcdRef
+	second.Name = "my-hc-second"
+
+	require.NoError(t, c.Observe(ctx, project, groupKey, []transport.ResourceRef{spannerEtcdRef, second}))
+
+	want := zeroDesireWrites()
+	want["read/success"] = 2
+	assert.Equal(t, want, desireWrites(t, reg, fstransport.ControllerNodePool))
+	assert.Equal(t, uint64(1), desireWriteObservations(t, reg, fstransport.ControllerNodePool))
+}
+
+func TestIntegration_DeleteMetrics_CountsAcrossChunks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	c, reg := newMetricsClient(t, fstransport.ControllerHC)
+	project := uniqueIntegrationProject("metrics-delete")
+	groupKey, err := transport.ClusterGroupKey("test-ns", "metrics-delete")
+	require.NoError(t, err)
+
+	// 200 ApplyDesires need two transactions (maxDeleteBatchSize is 166).
+	const resourceCount = 200
+	seedDesirePairs(ctx, t, project, groupKey, resourceCount)
+
+	require.NoError(t, c.Delete(ctx, project, groupKey))
+
+	want := zeroDesireWrites()
+	want["delete/success"] = resourceCount
+	assert.Equal(t, want, desireWrites(t, reg, fstransport.ControllerHC))
+	assert.Equal(t, uint64(1), desireWriteObservations(t, reg, fstransport.ControllerHC),
+		"one observation covers both chunks")
+}
+
+func TestIntegration_DesireMetrics_ZeroWriteCallsRecordNothing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	c, reg := newMetricsClient(t, fstransport.ControllerHC)
+	project := uniqueIntegrationProject("metrics-zero")
+	groupKey, err := transport.ClusterGroupKey("test-ns", "metrics-zero")
+	require.NoError(t, err)
+
+	require.NoError(t, c.Delete(ctx, project, groupKey), "no ApplyDesires for the groupKey")
+	_, err = c.Apply(ctx, project, groupKey, [][]byte{nil, {}})
+	require.NoError(t, err, "only empty manifests")
+
+	assert.Equal(t, zeroDesireWrites(), desireWrites(t, reg, fstransport.ControllerHC))
+	assert.Equal(t, uint64(0), desireWriteObservations(t, reg, fstransport.ControllerHC))
+}
+
+func TestIntegration_DesireMetrics_PreWriteFailureRecordsNothing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	c, reg := newMetricsClient(t, fstransport.ControllerHC)
+	project := uniqueIntegrationProject("metrics-prewrite")
+	groupKey, err := transport.ClusterGroupKey("test-ns", "metrics-prewrite")
+	require.NoError(t, err)
+
+	_, err = c.Apply(ctx, project, groupKey, [][]byte{unnamedConfigMap(t)})
+	require.ErrorContains(t, err, "parse manifest")
+
+	assert.Equal(t, zeroDesireWrites(), desireWrites(t, reg, fstransport.ControllerHC))
+	assert.Equal(t, uint64(0), desireWriteObservations(t, reg, fstransport.ControllerHC))
+}
+
+func TestIntegration_DesireMetrics_MidLoopPreWriteFailureTalliesEnqueued(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	c, reg := newMetricsClient(t, fstransport.ControllerHC)
+	project := uniqueIntegrationProject("metrics-midloop")
+	groupKey, err := transport.ClusterGroupKey("test-ns", "metrics-midloop")
+	require.NoError(t, err)
+
+	_, err = c.Apply(ctx, project, groupKey, [][]byte{
+		hcManifest(t, testClusterID, "metrics-midloop"),
+		unnamedConfigMap(t),
+	})
+	require.ErrorContains(t, err, "firestore transport: Apply")
+	require.ErrorContains(t, err, "parse manifest: missing metadata.name")
+
+	want := zeroDesireWrites()
+	want["apply/success"] = 1
+	want["read/success"] = 1
+	assert.Equal(t, want, desireWrites(t, reg, fstransport.ControllerHC))
+	assert.Equal(t, uint64(1), desireWriteObservations(t, reg, fstransport.ControllerHC))
+
+	// No sleep: settle flushed the enqueued jobs before Apply returned.
+	specsClient, err := firestore.NewClientWithDatabase(ctx, project, "specs", emulatorOpts(t)...)
+	require.NoError(t, err)
+	closeFirestoreClient(t, specsClient)
+	for _, collection := range []string{"applydesires", "readdesires"} {
+		snaps, err := specsClient.Collection(collection).Where("spec.groupKey", "==", groupKey).Documents(ctx).GetAll()
+		require.NoError(t, err)
+		assert.Len(t, snaps, 1, "%s document flushed before Apply returned", collection)
+	}
 }
