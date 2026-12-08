@@ -8,6 +8,7 @@ import (
 
 	fstransport "github.com/openshift-online/gecko/controllers/client/transport/firestore"
 	hc "github.com/openshift-online/gecko/controllers/hc"
+	"github.com/openshift-online/gecko/controllers/util/fleetmetrics"
 	"github.com/openshift-online/gecko/controllers/util/setup"
 	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
 
@@ -63,6 +64,7 @@ func NewCommand(rf *setup.RootFlags) *cobra.Command {
 			}
 
 			t.WithMetrics(fstransport.NewMetrics(ctrlmetrics.Registry), fstransport.ControllerHC)
+			fleetmetrics.NewClusterCollector(ctrlmetrics.Registry, mgr.GetCache(), log)
 
 			rec := hc.New(t, log, mgr.GetClient(), customerLabels, pullSecretStoreName, pullSecretGCPKey,
 				hc.WithSpannerEtcd(spannerEtcdEnabled)).
