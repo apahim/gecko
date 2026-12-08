@@ -14,11 +14,15 @@ package fleetmetrics
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/openshift-online/gecko/controllers/util/logger"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -29,6 +33,10 @@ const (
 	stateDeleting = "deleting"
 )
 
+// reasonOther is the label value for any condition reason that is not on the
+// allowlist, an empty reason included.
+const reasonOther = "other"
+
 // listTimeout bounds the cache List in Collect. controller-runtime starts the
 // metrics server before the caches, so an unbounded List could hang a scrape
 // while the informer is still syncing.
@@ -36,7 +44,26 @@ const listTimeout = 5 * time.Second
 
 // object is the part of a listed resource the collector counts.
 type object struct {
-	deleting bool
+	deleting   bool
+	conditions []metav1.Condition
+}
+
+// conditionSpec is one gecko-owned condition type, the status it is expected to
+// hold, and the reasons that may appear as label values.
+type conditionSpec struct {
+	condType string
+	expected metav1.ConditionStatus
+	reasons  []string
+}
+
+// bucket maps a condition reason to its label value: the reason itself when it
+// is allowlisted, reasonOther otherwise. It is the only path from object data
+// into a label value.
+func (s conditionSpec) bucket(reason string) string {
+	if slices.Contains(s.reasons, reason) {
+		return reason
+	}
+	return reasonOther
 }
 
 // listFunc lists one kind from r and reduces it to counted objects.
@@ -45,10 +72,13 @@ type listFunc func(ctx context.Context, r client.Reader) ([]object, error)
 // kindSpec describes one kind's gauges.
 type kindSpec struct {
 	// kind is used in log text only and never becomes a label value.
-	kind      string
-	totalName string
-	totalHelp string
-	list      listFunc
+	kind       string
+	totalName  string
+	totalHelp  string
+	condName   string
+	condHelp   string
+	conditions []conditionSpec
+	list       listFunc
 }
 
 // Collector is a stateless prometheus.Collector over one resource kind. Its
@@ -59,6 +89,8 @@ type Collector struct {
 	log       logger.Logger
 	kind      string
 	totalDesc *prometheus.Desc
+	condDesc  *prometheus.Desc
+	specs     []conditionSpec
 	list      listFunc
 }
 
@@ -69,6 +101,8 @@ func newCollector(reg prometheus.Registerer, reader client.Reader, log logger.Lo
 		log:       log,
 		kind:      k.kind,
 		totalDesc: prometheus.NewDesc(k.totalName, k.totalHelp, []string{"state"}, nil),
+		condDesc:  prometheus.NewDesc(k.condName, k.condHelp, []string{"condition", "reason"}, nil),
+		specs:     k.conditions,
 		list:      k.list,
 	}
 	reg.MustRegister(c)
@@ -80,6 +114,7 @@ func newCollector(reg prometheus.Registerer, reader client.Reader, log logger.Lo
 // a checked collector.
 func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.totalDesc
+	ch <- c.condDesc
 }
 
 // Collect lists the kind from the cache and emits the gauges. When the list
@@ -95,15 +130,45 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 		return
 	}
 
+	// Counts live in locals only, so parallel scrapes never share them and
+	// nothing carries over to the next scrape.
 	totals := map[string]int{stateActive: 0, stateDeleting: 0}
+	counts := c.zeroCounts()
 	for _, o := range objects {
 		if o.deleting {
 			totals[stateDeleting]++
 		} else {
 			totals[stateActive]++
 		}
+		for i, spec := range c.specs {
+			// Looking up each fixed spec counts an object at most once per
+			// type and ignores mirrored HostedCluster conditions by construction.
+			cond := meta.FindStatusCondition(o.conditions, spec.condType)
+			if cond == nil || cond.Status == spec.expected {
+				continue
+			}
+			counts[i][spec.bucket(cond.Reason)]++
+		}
 	}
 
 	ch <- prometheus.MustNewConstMetric(c.totalDesc, prometheus.GaugeValue, float64(totals[stateActive]), stateActive)
 	ch <- prometheus.MustNewConstMetric(c.totalDesc, prometheus.GaugeValue, float64(totals[stateDeleting]), stateDeleting)
+	for i, spec := range c.specs {
+		for _, reason := range append(slices.Clone(spec.reasons), reasonOther) {
+			ch <- prometheus.MustNewConstMetric(c.condDesc, prometheus.GaugeValue, float64(counts[i][reason]), spec.condType, reason)
+		}
+	}
+}
+
+// zeroCounts returns one count map per spec with every allowlisted reason and
+// reasonOther at 0, so a healthy or empty fleet still reports explicit zeros.
+func (c *Collector) zeroCounts() []map[string]int {
+	counts := make([]map[string]int, len(c.specs))
+	for i, spec := range c.specs {
+		counts[i] = map[string]int{reasonOther: 0}
+		for _, reason := range spec.reasons {
+			counts[i][reason] = 0
+		}
+	}
+	return counts
 }
