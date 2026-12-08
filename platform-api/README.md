@@ -133,3 +133,21 @@ coordinator approves eligible releases before version resolution and installatio
 observed version, and `status.conditions` reports upgrade progress and failures.
 See [NodePool upgrade flow](../controllers/nodepoolupgrade/README.md) for
 request, watch, cancellation, and validation examples.
+
+### Cluster creation version policy
+
+New production clusters accept a `spec.release.version` minor stream such as
+`5.0`; the platform chooses and manages the control-plane patch. Exact versions,
+including prereleases, are rejected by both public and private create admission.
+Existing clusters and upgrade requests keep their current validation behavior.
+
+Development and test deployments can retain exact-version creation through the
+operator-controlled `gecko.cluster.create.allow-exact-version` Boolean feature
+flag. The flag defaults to `false`, including when no provider is configured or
+flag evaluation fails. It is configured with the existing flagd environment
+configuration, not a field in the create request.
+
+Roll out the infrastructure feature-flag values for dev, CI, integration, and
+stage **before** deploying the enforcing API image. Production keeps the flag
+false. The CLI accepts minor streams without resolving them to an exact patch
+on the caller's behalf.

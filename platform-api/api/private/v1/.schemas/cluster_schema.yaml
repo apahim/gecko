@@ -701,10 +701,11 @@ properties:
             type: string
           version:
             description: |-
-              version is the desired OpenShift release. A major.minor value (for example,
-              4.23) selects the newest eligible patch in the selected channel. Cluster
-              requests are normalized to a complete version before upgrade approval.
-              Complete semantic versions, including prereleases, are also accepted.
+              version is the desired OpenShift release. For new production clusters,
+              specify major.minor (for example, 5.0); the platform selects and manages
+              the control-plane patch version. Development and test environments may
+              also allow complete semantic versions, including prereleases, at creation.
+              Upgrade requests may use a minor stream or a complete semantic version.
               The running version is reported in status, independently of this target.
             maxLength: 63
             minLength: 1
