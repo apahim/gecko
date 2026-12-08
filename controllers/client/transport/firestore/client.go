@@ -210,8 +210,10 @@ func (c *Client) Observe(ctx context.Context, targetCluster, groupKey string, re
 		return err
 	}
 
+	start := time.Now()
 	batch := mc.specs.BulkWriter(ctx)
-	jobs := make([]*firestore.BulkWriterJob, 0, len(refs))
+	writes := make([]pendingWrite, 0, len(refs))
+	var preErr error
 	for _, r := range refs {
 		ref := kubeapplier.ResourceReference{
 			Group: r.Group, Version: r.Version, Resource: r.Resource, Namespace: r.Namespace, Name: r.Name,
@@ -219,15 +221,21 @@ func (c *Client) Observe(ctx context.Context, targetCluster, groupKey string, re
 		readID, readData := buildReadDesireDoc(groupKey, targetCluster, ref)
 		job, err := batch.Set(mc.specs.Collection(collectionReadDesires).Doc(readID), readData)
 		if err != nil {
-			return fmt.Errorf("firestore transport: Observe %s/%s set read desire: %w", targetCluster, groupKey, err)
+			preErr = fmt.Errorf("firestore transport: Observe %s/%s set read desire: %w", targetCluster, groupKey, err)
+			break
 		}
-		jobs = append(jobs, job)
+		writes = append(writes, pendingWrite{kind: kindRead, wait: jobWait(job)})
 	}
-	batch.Flush()
-	for _, job := range jobs {
-		if _, err := job.Results(); err != nil {
-			return fmt.Errorf("firestore transport: Observe %s/%s write error: %w", targetCluster, groupKey, err)
+
+	writeErr := settle(c.rec, batch.Flush, writes, start)
+	if preErr != nil {
+		if writeErr != nil {
+			c.log.Errorf(ctx, "firestore transport: Observe %s/%s write error while aborting on an earlier failure: %v", targetCluster, groupKey, writeErr)
 		}
+		return preErr
+	}
+	if writeErr != nil {
+		return fmt.Errorf("firestore transport: Observe %s/%s write error: %w", targetCluster, groupKey, writeErr)
 	}
 	return nil
 }
@@ -378,6 +386,7 @@ func (c *Client) Delete(ctx context.Context, targetCluster, groupKey string) err
 	// Process in chunks to stay within Firestore's 500-write-per-transaction
 	// limit. Each resource requires 3 writes (Set DeleteDesire, Delete
 	// ReadDesire, Delete ApplyDesire).
+	start := time.Now()
 	var errs []error
 	for i := 0; i < len(applySnaps); i += maxDeleteBatchSize {
 		end := i + maxDeleteBatchSize
@@ -415,10 +424,14 @@ func (c *Client) Delete(ctx context.Context, targetCluster, groupKey string) err
 			}
 			return nil
 		})
+		// Count once per chunk, after RunTransaction returns: the callback above
+		// is re-run on aborted transactions and must not count.
+		c.rec.countWrites(kindDelete, resultOf(err), len(chunk))
 		if err != nil {
 			errs = append(errs, fmt.Errorf("chunk %d-%d: %w", i, end-1, err))
 		}
 	}
+	c.rec.observeSince(start)
 
 	if len(errs) > 0 {
 		return fmt.Errorf("firestore transport: Delete %s/%s: %d chunk(s) failed: %w", targetCluster, groupKey, len(errs), errors.Join(errs...))
