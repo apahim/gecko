@@ -9,6 +9,8 @@ import (
 	"github.com/openshift-online/gecko/controllers/util/setup"
 	"github.com/openshift-online/gecko/controllers/versionresolution"
 	versionsynccontroller "github.com/openshift-online/gecko/controllers/versionsync"
+
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 // NewCommand returns the version-sync subcommand.
@@ -64,7 +66,8 @@ func NewCommand(rootFlags *setup.RootFlags) *cobra.Command {
 			if ciSource != nil {
 				controller = versionsynccontroller.NewCIController(ciSource, log, manager.GetClient())
 			}
-			controller.SetEligibilityInterval(eligibilityInterval)
+			controller.SetEligibilityInterval(eligibilityInterval).
+				WithMetrics(versionsynccontroller.NewMetrics(ctrlmetrics.Registry))
 
 			if err := manager.Add(controller); err != nil {
 				return fmt.Errorf("add version-sync controller: %w", err)

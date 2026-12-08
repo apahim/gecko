@@ -48,6 +48,7 @@ type Controller struct {
 	log                     logger.Logger
 	apiClient               client.Client
 	eligibilityInterval     time.Duration
+	metrics                 *Metrics
 }
 
 func NewController(
@@ -74,6 +75,12 @@ func (c *Controller) SetEligibilityInterval(interval time.Duration) *Controller 
 	if interval > 0 {
 		c.eligibilityInterval = interval
 	}
+	return c
+}
+
+// WithMetrics attaches version-sync metrics. A nil value keeps metrics off.
+func (c *Controller) WithMetrics(m *Metrics) *Controller {
+	c.metrics = m
 	return c
 }
 
@@ -134,6 +141,7 @@ func (c *Controller) sync(ctx context.Context, log logger.Logger) {
 		return
 	}
 	c.reportDefaults(ctx, log, channels, desired, "")
+	c.metrics.recordSuccess()
 	// Refresh availability immediately so post-apply generation bumps get a
 	// current observedGeneration instead of waiting for the fast loop.
 	c.refreshEligibility(ctx, log)
