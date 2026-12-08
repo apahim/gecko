@@ -43,7 +43,7 @@ type Input struct {
 	ControllerAvailabilityPolicy string            // default: "HighlyAvailable"
 	CPOImage                     string            // optional — set CPO annotation if non-empty
 	CAPGImage                    string            // optional — set CAPG annotation if non-empty
-	Slug                         string            // default: "user" (username slug for DNS names)
+	Slug                         string            // allocated by the slug-controller into spec.slug; the "user" fallback in Build is transitional
 	ResourceLabels               map[string]string // optional — sets spec.platform.gcp.resourceLabels on the HostedCluster CR
 	SpannerEtcd                  bool              // opt the HostedCluster in to socketcd's Spanner-backed Unmanaged etcd; immutable once created
 }
@@ -69,6 +69,10 @@ func Build(input Input) ([][]byte, error) {
 		input.ControllerAvailabilityPolicy = "HighlyAvailable"
 	}
 	if input.Slug == "" {
+		// Transitional: clusters created before the slug-controller have no
+		// spec.slug; the slug-controller backfills "user" for them. Once every
+		// cluster carries a persisted slug, this fallback and the Input.Slug
+		// default can be removed (GCP-1572 phase 4 cleanup).
 		input.Slug = "user"
 	}
 
@@ -136,18 +140,26 @@ func buildManifests(input Input, clusterNS, hcNS string) ([][]byte, error) {
 	return manifests, nil
 }
 
+// clusterDomain returns the cluster-unique DNS segment all cluster
+// hostnames are built from: <safeName>-<slug>.<baseDomain>. The slug is
+// allocated by the slug-controller, making the segment unique across all
+// clusters (GCP-1572).
+func clusterDomain(input Input) string {
+	return fmt.Sprintf("%s-%s.%s", input.ClusterName, input.Slug, input.BaseDomain)
+}
+
 // ingressDomain returns the guest ingress domain for the DNS fields set below.
 // HyperShift's BaseDomain is the configured dns.baseDomain when
 // baseDomainPrefix is empty, and its IngressDomain is "apps." + BaseDomain.
 func ingressDomain(input Input) string {
-	return fmt.Sprintf("apps.in.%s-%s.%s", input.ClusterName, input.Slug, input.BaseDomain)
+	return "apps.in." + clusterDomain(input)
 }
 
 // acmeChallengeTarget returns the name in the regional zone that the
 // management-cluster cert-manager writes DNS-01 TXT records to. HyperShift
 // publishes a CNAME from _acme-challenge.<ingressDomain> to this target.
 func acmeChallengeTarget(input Input) string {
-	return fmt.Sprintf("_acme-challenge.ingress.%s-%s.%s", input.ClusterName, input.Slug, input.BaseDomain)
+	return "_acme-challenge.ingress." + clusterDomain(input)
 }
 
 func buildNamespace(input Input, clusterNS string) ([]byte, error) {
@@ -219,7 +231,7 @@ func buildExternalSecret(input Input, clusterNS string) ([]byte, error) {
 
 func buildCertificate(input Input, clusterNS string) ([]byte, error) {
 	genStr := strconv.FormatInt(input.Generation, 10)
-	dnsName := fmt.Sprintf("*.%s-%s.%s", input.ClusterName, input.Slug, input.BaseDomain)
+	dnsName := "*." + clusterDomain(input)
 	obj := map[string]any{
 		"apiVersion": "cert-manager.io/v1",
 		"kind":       "Certificate",
@@ -315,8 +327,8 @@ func buildIngressCertificate(input Input, clusterNS string) ([]byte, error) {
 
 func buildHostedCluster(input Input, clusterNS string) ([]byte, error) {
 	genStr := strconv.FormatInt(input.Generation, 10)
-	apiHostname := fmt.Sprintf("api.%s-%s.%s", input.ClusterName, input.Slug, input.BaseDomain)
-	oauthHostname := fmt.Sprintf("oauth.%s-%s.%s", input.ClusterName, input.Slug, input.BaseDomain)
+	apiHostname := "api." + clusterDomain(input)
+	oauthHostname := "oauth." + clusterDomain(input)
 
 	annotations := map[string]any{
 		"gcp.managed.openshift.io/generation":                           genStr,
@@ -362,7 +374,7 @@ func buildHostedCluster(input Input, clusterNS string) ([]byte, error) {
 				"name": "pull-secret",
 			},
 			"dns": map[string]any{
-				"baseDomain":       fmt.Sprintf("in.%s-%s.%s", input.ClusterName, input.Slug, input.BaseDomain),
+				"baseDomain":       "in." + clusterDomain(input),
 				"baseDomainPrefix": "",
 			},
 			"networking": map[string]any{

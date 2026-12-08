@@ -271,6 +271,7 @@ func (r *Reconciler) manifestInput(cluster *privatev1.Cluster) (manifest.Input, 
 	return manifest.Input{
 		ClusterID:                 string(cluster.UID),
 		ClusterName:               safeName,
+		Slug:                      cluster.Spec.Slug,
 		Generation:                cluster.Generation,
 		CreatedBy:                 cluster.Annotations[constants.AnnotationCreatedBy],
 		InfraID:                   cluster.Spec.InfraID,
@@ -334,6 +335,16 @@ func (r *Reconciler) prerequisitesReady(ctx context.Context, cluster *privatev1.
 		}
 		log.Infof(ctx, "vr version %q does not match spec version %q, requeueing after %s",
 			cluster.Status.VersionResolution.ReleaseVersion, privatev1.ClusterInstallationVersion(cluster), requeuePending)
+		return false, nil
+	}
+
+	if cluster.Spec.Slug == "" {
+		if r.setWaitingConditions(cluster, "SlugNotComputed", "Waiting for DNS slug allocation") {
+			if err := r.client.Status().Update(ctx, cluster); err != nil && !apierrors.IsConflict(err) {
+				return false, fmt.Errorf("%s: update cluster status: %w", adapterName, err)
+			}
+		}
+		log.Infof(ctx, "slug not computed, requeueing after %s", requeuePending)
 		return false, nil
 	}
 

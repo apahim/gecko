@@ -3,6 +3,7 @@ package v1
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -26,6 +27,11 @@ var validControlPlaneMaintenanceDays = map[string]struct{}{
 	"sunday":    {},
 }
 
+// slugPattern matches controller-allocated DNS slugs: 8 hex characters from
+// the cluster UID hash with up to 4 collision-discriminator characters, or
+// the "user" value backfilled onto clusters that predate the slug-controller.
+var slugPattern = regexp.MustCompile(`^(user|[a-f0-9]{8}[a-z]{0,4})$`)
+
 // Default sets private, system-derived defaults for Cluster.
 func (c *Cluster) Default(_ context.Context) error {
 	if c.Spec.SafeName == "" {
@@ -38,6 +44,9 @@ func (c *Cluster) Default(_ context.Context) error {
 func (c *Cluster) ValidateCreate(ctx context.Context) error {
 	if c.Spec.SafeName != DefaultSafeName(c.Name, c.UID) {
 		return fmt.Errorf("spec.safeName must be the default safe name for metadata.name")
+	}
+	if err := c.validateSlug(nil); err != nil {
+		return err
 	}
 	if err := c.validateIngressEmail(); err != nil {
 		return err
@@ -90,6 +99,9 @@ func (c *Cluster) ValidateUpdate(ctx context.Context, oldObj runtime.Object) err
 	if !ok {
 		return fmt.Errorf("expected old object to be *Cluster, got %T", oldObj)
 	}
+	if err := c.validateSlug(oldCluster); err != nil {
+		return err
+	}
 	if err := c.validateIAM(ctx, oldCluster); err != nil {
 		return err
 	}
@@ -133,6 +145,28 @@ func (c *Cluster) validateIngressEmail() error {
 	suffix := "@" + gcp.ProjectID + ".iam.gserviceaccount.com"
 	if !strings.HasSuffix(*email, suffix) {
 		return fmt.Errorf("spec.platform.gcp.workloadIdentity.serviceAccountsRef.ingressEmail must belong to project %q", gcp.ProjectID)
+	}
+	return nil
+}
+
+// validateSlug enforces the slug lifecycle: empty at creation, backfilled by
+// the slug-controller only in the documented format, and immutable once set.
+// A nil old object means the Cluster is being created.
+func (c *Cluster) validateSlug(old *Cluster) error {
+	if old == nil {
+		if c.Spec.Slug != "" {
+			return fmt.Errorf("spec.slug must be empty at creation; it is allocated by the platform")
+		}
+		return nil
+	}
+	if old.Spec.Slug != "" {
+		if c.Spec.Slug != old.Spec.Slug {
+			return fmt.Errorf("spec.slug is immutable")
+		}
+		return nil
+	}
+	if c.Spec.Slug != "" && !slugPattern.MatchString(c.Spec.Slug) {
+		return fmt.Errorf("spec.slug must match %s", slugPattern.String())
 	}
 	return nil
 }

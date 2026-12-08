@@ -727,6 +727,21 @@ properties:
         x-kubernetes-validations:
         - message: safeName is immutable
           rule: oldSelf == "" || self == oldSelf
+      slug:
+        description: |-
+          slug is a private, immutable DNS slug that makes the cluster's DNS names
+          (<safeName>-<slug>.<baseDomain>) unique across all clusters. It is
+          allocated once by the slug-controller: the first 8 hex characters of a
+          hash of the cluster UID, extended with a discriminator character only to
+          resolve collisions. Clusters that existed before the slug-controller are
+          backfilled with "user", the value their DNS names already use. Once set,
+          this value is immutable.
+        maxLength: 12
+        pattern: ^(user|[a-f0-9]{8}[a-z]{0,4})$
+        type: string
+        x-kubernetes-validations:
+        - message: slug is immutable
+          rule: oldSelf == "" || self == oldSelf
     required:
     - networking
     - platform
