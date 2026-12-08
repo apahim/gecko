@@ -35,6 +35,9 @@ var controllerCharts = []string{
 	"gecko-control-plane-upgrade",
 	"gecko-nodepool-upgrade",
 	"gecko-nodepool-vr-resolution",
+	"gecko-gar-access",
+	"gecko-placement",
+	"gecko-version-resolution",
 }
 
 // serviceKindLine matches a top-level `kind: Service` line exactly, so
