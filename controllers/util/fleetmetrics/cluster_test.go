@@ -135,15 +135,15 @@ func cond(condType string, status metav1.ConditionStatus, reason string) metav1.
 	return metav1.Condition{Type: condType, Status: status, Reason: reason}
 }
 
-// gatherPairs returns the gecko_clusters_conditions series from reg keyed by
-// (condition, reason). It reads the gathered families through their getters.
-func gatherPairs(t *testing.T, reg *prometheus.Registry) map[[2]string]float64 {
+// gatherPairs returns the series of the named conditions family from reg keyed
+// by (condition, reason). It reads the gathered families through their getters.
+func gatherPairs(t *testing.T, reg *prometheus.Registry, name string) map[[2]string]float64 {
 	t.Helper()
 	families, err := reg.Gather()
 	require.NoError(t, err)
 	out := map[[2]string]float64{}
 	for _, f := range families {
-		if f.GetName() != "gecko_clusters_conditions" {
+		if f.GetName() != name {
 			continue
 		}
 		for _, m := range f.GetMetric() {
@@ -157,14 +157,15 @@ func gatherPairs(t *testing.T, reg *prometheus.Registry) map[[2]string]float64 {
 	return out
 }
 
-// gatherStates returns the gecko_clusters series from reg keyed by state.
-func gatherStates(t *testing.T, reg *prometheus.Registry) map[string]float64 {
+// gatherStates returns the series of the named totals family from reg keyed by
+// state.
+func gatherStates(t *testing.T, reg *prometheus.Registry, name string) map[string]float64 {
 	t.Helper()
 	families, err := reg.Gather()
 	require.NoError(t, err)
 	out := map[string]float64{}
 	for _, f := range families {
-		if f.GetName() != "gecko_clusters" {
+		if f.GetName() != name {
 			continue
 		}
 		for _, m := range f.GetMetric() {
@@ -300,7 +301,7 @@ func TestClusterConditionCounts(t *testing.T) {
 			reg := prometheus.NewPedanticRegistry()
 			NewClusterCollector(reg, newClusterReader(t, tt.objs...), newTestLogger(t))
 
-			got := gatherPairs(t, reg)
+			got := gatherPairs(t, reg, "gecko_clusters_conditions")
 			require.Len(t, got, len(clusterPairs))
 			var wantSum float64
 			for _, p := range clusterPairs {
@@ -309,7 +310,7 @@ func TestClusterConditionCounts(t *testing.T) {
 			}
 			assert.Equal(t, wantSum, sum(got))
 
-			states := gatherStates(t, reg)
+			states := gatherStates(t, reg, "gecko_clusters")
 			var deleting float64
 			for _, o := range tt.objs {
 				if o.GetDeletionTimestamp() != nil {
@@ -350,7 +351,7 @@ func TestClusterCollectorLabelSet(t *testing.T) {
 	assert.Equal(t, map[string]int{"gecko_clusters": 2, "gecko_clusters_conditions": 22}, series)
 
 	got := make([][2]string, 0, len(clusterPairs))
-	for p := range gatherPairs(t, reg) {
+	for p := range gatherPairs(t, reg, "gecko_clusters_conditions") {
 		got = append(got, p)
 	}
 	assert.ElementsMatch(t, clusterPairs, got)
@@ -385,7 +386,7 @@ func TestClusterCollectorNoIdentifiersInLabels(t *testing.T) {
 	for _, leaked := range []string{name, namespace, uid, message} {
 		assert.NotContains(t, string(body), leaked)
 	}
-	assert.Equal(t, 1.0, gatherPairs(t, reg)[[2]string{"ResourcesApplied", "other"}])
+	assert.Equal(t, 1.0, gatherPairs(t, reg, "gecko_clusters_conditions")[[2]string{"ResourcesApplied", "other"}])
 }
 
 // expectedClusterExposition renders the full expected output of a Cluster
@@ -413,18 +414,18 @@ func TestClusterCollectorTracksCreateDelete(t *testing.T) {
 		assert.Equal(t, 24, testutil.CollectAndCount(c), "series set must stay fixed: %s", step)
 	}
 	assertSeries("baseline")
-	baseStates, basePairs := gatherStates(t, reg), gatherPairs(t, reg)
+	baseStates, basePairs := gatherStates(t, reg, "gecko_clusters"), gatherPairs(t, reg, "gecko_clusters_conditions")
 
 	cluster := newCluster("proj-a", "tracked", cond("ResourcesApplied", metav1.ConditionFalse, "ApplyFailed"))
 	cluster.Finalizers = []string{"test"}
 	require.NoError(t, reader.Create(ctx, cluster))
-	states, pairs := gatherStates(t, reg), gatherPairs(t, reg)
+	states, pairs := gatherStates(t, reg, "gecko_clusters"), gatherPairs(t, reg, "gecko_clusters_conditions")
 	assert.Equal(t, baseStates[stateActive]+1, states[stateActive])
 	assert.Equal(t, basePairs[[2]string{"ResourcesApplied", "ApplyFailed"}]+1, pairs[[2]string{"ResourcesApplied", "ApplyFailed"}])
 	assertSeries("after create")
 
 	require.NoError(t, reader.Delete(ctx, cluster))
-	states, pairs = gatherStates(t, reg), gatherPairs(t, reg)
+	states, pairs = gatherStates(t, reg, "gecko_clusters"), gatherPairs(t, reg, "gecko_clusters_conditions")
 	assert.Equal(t, baseStates[stateActive], states[stateActive])
 	assert.Equal(t, baseStates[stateDeleting]+1, states[stateDeleting])
 	assert.Equal(t, basePairs[[2]string{"ResourcesApplied", "ApplyFailed"}]+1, pairs[[2]string{"ResourcesApplied", "ApplyFailed"}], "a deleting cluster still counts until it leaves")
@@ -434,7 +435,7 @@ func TestClusterCollectorTracksCreateDelete(t *testing.T) {
 	require.NoError(t, reader.Get(ctx, client.ObjectKeyFromObject(cluster), &held))
 	held.Finalizers = nil
 	require.NoError(t, reader.Update(ctx, &held))
-	assert.Equal(t, baseStates, gatherStates(t, reg))
-	assert.Equal(t, basePairs, gatherPairs(t, reg))
+	assert.Equal(t, baseStates, gatherStates(t, reg, "gecko_clusters"))
+	assert.Equal(t, basePairs, gatherPairs(t, reg, "gecko_clusters_conditions"))
 	assertSeries("after finalizer removed")
 }
