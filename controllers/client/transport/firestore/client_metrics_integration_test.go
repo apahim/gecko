@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/openshift-online/gecko/controllers/client/transport"
 	fstransport "github.com/openshift-online/gecko/controllers/client/transport/firestore"
@@ -43,6 +48,36 @@ func newMetricsClient(t *testing.T, controller string) (*fstransport.Client, *pr
 	require.NoError(t, err)
 	reg := prometheus.NewRegistry()
 	c := fstransport.New(log, emulatorOpts(t)...).WithMetrics(fstransport.NewMetrics(reg), controller)
+	t.Cleanup(c.Close)
+	return c, reg
+}
+
+// failingUnary fails every unary RPC whose full method name ends in
+// methodSuffix with PermissionDenied and passes all others through.
+func failingUnary(methodSuffix string) grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if strings.HasSuffix(method, methodSuffix) {
+			return status.Error(codes.PermissionDenied, "injected")
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+}
+
+// newFailingMetricsClient builds a metrics-bound transport client whose unary
+// RPCs ending in methodSuffix fail with PermissionDenied. opts must come from
+// emulatorOpts and any seeding client must already be built: with
+// FIRESTORE_EMULATOR_HOST set the Firestore SDK dials its own connection and
+// ignores dial options, so the variable is cleared here, before the transport
+// client's first (lazy) connection. t.Setenv restores it when the test ends,
+// which is why none of these tests may run in parallel.
+func newFailingMetricsClient(t *testing.T, opts []option.ClientOption, controller, methodSuffix string) (*fstransport.Client, *prometheus.Registry) {
+	t.Helper()
+	t.Setenv("FIRESTORE_EMULATOR_HOST", "")
+	log, err := logger.NewLogger(logger.DefaultConfig())
+	require.NoError(t, err)
+	reg := prometheus.NewRegistry()
+	opts = append(opts, option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(failingUnary(methodSuffix))))
+	c := fstransport.New(log, opts...).WithMetrics(fstransport.NewMetrics(reg), controller)
 	t.Cleanup(c.Close)
 	return c, reg
 }
@@ -284,4 +319,76 @@ func TestIntegration_DesireMetrics_MidLoopPreWriteFailureTalliesEnqueued(t *test
 		require.NoError(t, err)
 		assert.Len(t, snaps, 1, "%s document flushed before Apply returned", collection)
 	}
+}
+
+func TestIntegration_ApplyMetrics_InjectedWriteFailureCountsEveryDocument(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	opts := emulatorOpts(t)
+	c, reg := newFailingMetricsClient(t, opts, fstransport.ControllerHC, "/BatchWrite")
+	project := uniqueIntegrationProject("metrics-apply-fail")
+	groupKey, err := transport.ClusterGroupKey("test-ns", "metrics-apply-fail")
+	require.NoError(t, err)
+
+	_, err = c.Apply(ctx, project, groupKey, [][]byte{
+		hcManifest(t, testClusterID, "metrics-apply-fail"),
+		npManifest(t, testClusterID, "np-a"),
+	})
+	require.ErrorContains(t, err, "firestore transport: Apply "+project+"/"+groupKey+" write error:")
+	require.ErrorContains(t, err, "PermissionDenied")
+
+	want := zeroDesireWrites()
+	want["apply/error"] = 2
+	want["read/error"] = 2
+	assert.Equal(t, want, desireWrites(t, reg, fstransport.ControllerHC))
+	assert.Equal(t, uint64(1), desireWriteObservations(t, reg, fstransport.ControllerHC))
+}
+
+func TestIntegration_ObserveMetrics_InjectedWriteFailureCountsEveryDocument(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	opts := emulatorOpts(t)
+	c, reg := newFailingMetricsClient(t, opts, fstransport.ControllerNodePool, "/BatchWrite")
+	project := uniqueIntegrationProject("metrics-observe-fail")
+	groupKey, err := transport.ClusterGroupKey("test-ns", "metrics-observe-fail")
+	require.NoError(t, err)
+
+	second := spannerEtcdRef
+	second.Name = "my-hc-second"
+
+	err = c.Observe(ctx, project, groupKey, []transport.ResourceRef{spannerEtcdRef, second})
+	require.ErrorContains(t, err, "firestore transport: Observe "+project+"/"+groupKey+" write error:")
+	require.ErrorContains(t, err, "PermissionDenied")
+
+	want := zeroDesireWrites()
+	want["read/error"] = 2
+	assert.Equal(t, want, desireWrites(t, reg, fstransport.ControllerNodePool))
+	assert.Equal(t, uint64(1), desireWriteObservations(t, reg, fstransport.ControllerNodePool))
+}
+
+func TestIntegration_DeleteMetrics_InjectedTransactionFailureCountsChunk(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	opts := emulatorOpts(t)
+	project := uniqueIntegrationProject("metrics-delete-fail")
+	groupKey, err := transport.ClusterGroupKey("test-ns", "metrics-delete-fail")
+	require.NoError(t, err)
+
+	// Seed while FIRESTORE_EMULATOR_HOST is still set; the failing client clears it.
+	const resourceCount = 3
+	seedDesirePairs(ctx, t, project, groupKey, resourceCount)
+
+	c, reg := newFailingMetricsClient(t, opts, fstransport.ControllerHC, "/BeginTransaction")
+
+	err = c.Delete(ctx, project, groupKey)
+	require.ErrorContains(t, err, "firestore transport: Delete "+project+"/"+groupKey+": 1 chunk(s) failed")
+	require.ErrorContains(t, err, "PermissionDenied")
+
+	want := zeroDesireWrites()
+	want["delete/error"] = resourceCount
+	assert.Equal(t, want, desireWrites(t, reg, fstransport.ControllerHC))
+	assert.Equal(t, uint64(1), desireWriteObservations(t, reg, fstransport.ControllerHC))
 }
