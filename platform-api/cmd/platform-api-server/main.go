@@ -24,11 +24,14 @@ import (
 	"github.com/openshift-online/gecko/orlop/pkg/apiserver/storage/memory"
 	"github.com/openshift-online/gecko/orlop/pkg/apiserver/storage/postgres"
 	spannerbackend "github.com/openshift-online/gecko/orlop/pkg/apiserver/storage/spanner"
+	"github.com/openshift-online/gecko/orlop/pkg/apiserver/types"
 	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
 	"github.com/openshift-online/gecko/platform-api/pkg/authn"
 	"github.com/openshift-online/gecko/platform-api/pkg/authz"
 	"github.com/openshift-online/gecko/platform-api/pkg/featureflags"
+	"github.com/openshift-online/gecko/platform-api/pkg/publicmetrics"
 	"github.com/openshift-online/gecko/platform-api/pkg/replicationguard"
+	"github.com/openshift-online/gecko/platform-api/pkg/storagemetrics"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	runtimeschema "k8s.io/apimachinery/pkg/runtime/schema"
@@ -54,6 +57,8 @@ func main() {
 		devAuth              bool
 		migrateOnly          bool
 		allowIAMApplications bool
+		publicAPIMetrics     bool
+		allowUnauthMetrics   bool
 	)
 
 	flag.StringVar(&address, "address", "0.0.0.0", "address to bind to")
@@ -74,6 +79,8 @@ func main() {
 	flag.BoolVar(&devAuth, "dev-auth", false, "accept X-Dev-User for public API authentication (local development only)")
 	flag.BoolVar(&migrateOnly, "migrate-only", false, "run Spanner DDL migrations and exit (for PreSync Jobs)")
 	flag.BoolVar(&allowIAMApplications, "enable-iam-application-writes", false, "allow new IAM application assertions after compatible API and controllers are deployed")
+	flag.BoolVar(&publicAPIMetrics, "public-api-metrics", true, "record public API golden-signal metrics (served on the private metrics endpoint)")
+	flag.BoolVar(&allowUnauthMetrics, "private-metrics-always-allow", false, "allow unauthenticated scrapes of the private /metrics endpoint by adding it to the authorization always-allow paths (served only on the private port; the Helm chart enables it explicitly for GMP collection — bare/kustomize deployments must opt in)")
 	flag.Parse()
 
 	logger := stdr.New(nil)
@@ -155,6 +162,16 @@ func main() {
 
 		log.Printf("Connected to Spanner: %s", spannerDB)
 		storageFactory = factory
+
+		// Register the changestream checkpoint gauge only when the Spanner
+		// backend is selected; a memory/Postgres deployment would otherwise
+		// export a stale gecko_storage_* series. Only the private Kubernetes
+		// API port serves this registry at /metrics (the public router has
+		// none), so the changestream freshness gauge is scrapeable only on
+		// the private port. Backend selection is the gate — no separate CLI
+		// flag, mirroring the replication write guard's disabled-deployment
+		// rationale.
+		storagemetrics.Register(spannerbackend.OldestActiveCheckpoint)
 	} else if dbHost := os.Getenv("DB_HOST"); dbHost != "" {
 		dbPort := os.Getenv("DB_PORT")
 		if dbPort == "" {
@@ -219,13 +236,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to create IAM catalog validator: %v", err)
 	}
+	releaseValidator.featureFlags = featureFlagEvaluator
 	privatev1.SetValidatorDeps(privatev1.ValidatorDeps{
-		RoleExists:                stores.RoleExists,
-		PlatformRoleExists:        stores.PlatformRoleExists,
-		ValidateNodePoolUpgrade:   upgradeValidator.Validate,
-		ValidateClusterRelease:    releaseValidator.Validate,
-		WIFConfigTemplate:         templateLookup,
-		AllowIAMApplicationWrites: allowIAMApplications,
+		ValidateClusterCreateRelease: releaseValidator.ValidateCreate,
+		RoleExists:                   stores.RoleExists,
+		PlatformRoleExists:           stores.PlatformRoleExists,
+		ValidateNodePoolUpgrade:      upgradeValidator.Validate,
+		ValidateClusterRelease:       releaseValidator.Validate,
+		WIFConfigTemplate:            templateLookup,
+		AllowIAMApplicationWrites:    allowIAMApplications,
 	})
 
 	publicResources := getPublicResources()
@@ -274,13 +293,27 @@ func main() {
 			AuthenticationKubeconfig: authnKubeconfig,
 			AuthorizationKubeconfig:  authzKubeconfig,
 			DisableAuth:              disableAuth,
+			// Kill switch for the anonymous private /metrics scrape (D-07):
+			// appends /metrics to the delegated authorization always-allow
+			// paths. Authentication still applies; anonymous authentication
+			// must stay enabled for scrapes to succeed.
+			AllowUnauthenticatedMetrics: allowUnauthMetrics,
 		},
 		Public: apiserver.PublicAPIOptions{
-			Enable:            enablePublic,
-			Address:           publicAddress,
-			Port:              publicPort,
-			Resources:         publicResources,
-			Scheme:            getPublicScheme(),
+			Enable:    enablePublic,
+			Address:   publicAddress,
+			Port:      publicPort,
+			Resources: publicResources,
+			Scheme:    getPublicScheme(),
+			// The static Middleware slot runs before CORS, and orlop
+			// appends the MiddlewareFactory output (authn, guard, authz)
+			// after CORS — so the golden-signal metrics middleware sees
+			// every request, including CORS-short-circuited preflights,
+			// before authentication, and 401/403/429 responses are counted
+			// under the correct resource bucket (D-03). Gated by
+			// --public-api-metrics (D-07); when the public API itself is
+			// disabled the public server is not built and no metrics flow.
+			Middleware:        publicMetricsMiddleware(publicAPIMetrics, publicResources),
 			MiddlewareFactory: publicMiddlewareFactory,
 		},
 		StorageFactory: storageFactory,
@@ -354,6 +387,24 @@ func conditionalAuthorizationMiddleware(evaluator booleanFeatureFlagEvaluator, a
 			}
 			next.ServeHTTP(w, r)
 		})
+	}
+}
+
+// publicMetricsMiddleware returns the public API golden-signal metrics
+// middleware for the static Public.Middleware slot, recording the
+// gecko_apiserver_* series into the legacyregistry served only on the
+// private metrics endpoint.
+//
+// When enabled is false it returns nil — no middleware is appended and the
+// metric vecs are never registered, so a deployment with metrics disabled
+// does not export always-zero series, mirroring the replication write
+// guard's disabled-deployment rationale (D-07 kill switch).
+func publicMetricsMiddleware(enabled bool, resources []types.ResourceInfo) []func(http.Handler) http.Handler {
+	if !enabled {
+		return nil
+	}
+	return []func(http.Handler) http.Handler{
+		publicmetrics.Middleware(publicmetrics.Config{Resources: resources}),
 	}
 }
 

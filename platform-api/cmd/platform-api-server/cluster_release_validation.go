@@ -15,8 +15,9 @@ import (
 
 //nolint:kubeapilinter // Runtime storage dependencies are not serialized API fields.
 type clusterReleaseValidator struct {
-	versions storage.ResourceStore
-	scheme   *runtime.Scheme
+	versions     storage.ResourceStore
+	scheme       *runtime.Scheme
+	featureFlags booleanFeatureFlagEvaluator
 }
 
 func newClusterReleaseValidator(factory apiserver.StorageFactory, scheme *runtime.Scheme) (*clusterReleaseValidator, error) {
@@ -29,6 +30,27 @@ func newClusterReleaseValidator(factory apiserver.StorageFactory, scheme *runtim
 		return nil, fmt.Errorf("create Version validation store: nil store")
 	}
 	return &clusterReleaseValidator{versions: store, scheme: scheme}, nil
+}
+
+const allowExactClusterCreateVersionFlag = "gecko.cluster.create.allow-exact-version"
+
+// ValidateCreate accepts minor streams by default. Exact releases are an
+// operator-controlled development/test capability, never a request override.
+func (v *clusterReleaseValidator) ValidateCreate(ctx context.Context, version, channelGroup string) error {
+	if !privatev1.IsMinorRelease(version) {
+		allowExact := false
+		if v.featureFlags != nil {
+			var err error
+			allowExact, err = v.featureFlags.Boolean(ctx, allowExactClusterCreateVersionFlag, false)
+			if err != nil {
+				allowExact = false
+			}
+		}
+		if !allowExact {
+			return fmt.Errorf("spec.release.version must be major.minor (for example, 5.0); control-plane patch versions are managed by the platform")
+		}
+	}
+	return v.Validate(ctx, version, channelGroup)
 }
 
 // Validate rejects release requests the Version catalog definitively does not
