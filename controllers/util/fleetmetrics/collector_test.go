@@ -22,6 +22,7 @@ import (
 	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
 
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -141,4 +142,38 @@ func TestCollectorDescribeDoesNotList(t *testing.T) {
 	_, err := reg.Gather()
 	require.NoError(t, err)
 	assert.Equal(t, 1, listCalls, "one Gather must list exactly once")
+}
+
+func TestCollectorLint(t *testing.T) {
+	c := NewClusterCollector(prometheus.NewRegistry(), newClusterReader(t,
+		newCluster("p", "a", cond("ResourcesApplied", metav1.ConditionFalse, "ApplyFailed")),
+		newDeletingCluster("p", "b")), newTestLogger(t))
+
+	problems, err := testutil.CollectAndLint(c)
+	require.NoError(t, err)
+	assert.Empty(t, problems)
+}
+
+func TestCollectorIdempotent(t *testing.T) {
+	reader := newClusterReader(t,
+		newCluster("p", "a", cond("ResourcesApplied", metav1.ConditionFalse, "ApplyFailed")),
+		newCluster("p", "b",
+			cond("VersionResolved", metav1.ConditionFalse, "VersionNotFoundInCatalog"),
+			cond("ControlPlaneUpgradeDegraded", metav1.ConditionTrue, "HostedClusterDegraded")),
+		newCluster("q", "c"),
+		newDeletingCluster("q", "d", cond("ResourcesApplied", metav1.ConditionUnknown, "PlacementNotReady")),
+	)
+	expected := expectedClusterExposition(3, 1, map[[2]string]float64{
+		{"ResourcesApplied", "ApplyFailed"}:                      1,
+		{"ResourcesApplied", "PlacementNotReady"}:                1,
+		{"VersionResolved", "VersionNotFoundInCatalog"}:          1,
+		{"ControlPlaneUpgradeDegraded", "HostedClusterDegraded"}: 1,
+	})
+
+	first := NewClusterCollector(prometheus.NewRegistry(), reader, newTestLogger(t))
+	for i := range 3 {
+		require.NoError(t, testutil.CollectAndCompare(first, strings.NewReader(expected)), "collect %d on the same collector", i+1)
+	}
+	second := NewClusterCollector(prometheus.NewRegistry(), reader, newTestLogger(t))
+	require.NoError(t, testutil.CollectAndCompare(second, strings.NewReader(expected)), "fresh collector over the same reader")
 }
