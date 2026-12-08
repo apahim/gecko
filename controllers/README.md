@@ -24,12 +24,14 @@ Gecko controllers use controller-runtime's `Manager`, `Reconciler` interface, an
 graph TD
     A[Cluster CR] -->|reconciles| B[placement]
     A -->|reconciles| C[version-resolution]
+    A -->|reconciles| L[slug]
     A ---|has .status| K((Cluster .status))
 
     B -->|writes PlacementResult| K
     C -->|writes VersionResolution| K
+    L -->|writes Spec.Slug + label| A
 
-    K -->|PlacementResult + VR| D[hc-controller]
+    K -->|PlacementResult + VR + Slug| D[hc-controller]
 
     E[NodePool CR] -->|reconciles| G[nodepoolvrresolution]
     G -->|VersionResolution| F[nodepool-controller]
@@ -56,6 +58,7 @@ graph TD
     style K fill:#f5a623,color:#fff
     style B fill:#4a90d9,color:#fff
     style C fill:#4a90d9,color:#fff
+    style L fill:#4a90d9,color:#fff
     style D fill:#e07b39,color:#fff
     style F fill:#e07b39,color:#fff
     style G fill:#4a90d9,color:#fff
@@ -76,6 +79,17 @@ Reconciles `Cluster` resources. Selects an eligible management cluster and DNS b
 - Filters by `mode=active`, caches results for 30s
 - Round-robins across eligible MCs and configured DNS domains
 - Writes `Status.PlacementResult` (ManagementClusterName, BaseDomain)
+
+### slug
+
+Reconciles `Cluster` resources. Allocates each cluster a DNS slug that makes the cluster's DNS names — `<safeName>-<slug>.<baseDomain>` — unique across all clusters (GCP-1572: the literal `user` slug, namespaced cluster names, and the 17-character safeName truncation could otherwise collide, silently crossing DNS zones, routes, and certificates between clusters).
+
+- The slug is the first 8 hex characters of the SHA-256 of the cluster UID, persisted exactly once in the private `spec.slug` and the `gcp.managed.openshift.io/dns-slug` label; it is never recomputed.
+- Collision treatment uses the label as a reservation: the controller writes its candidate slug to the label, verifies through the uncached API reader that no other cluster holds the same `<safeName, slug>` segment, and tie-breaks by UID (lowest UID keeps the slug; losers extend theirs with a discriminator character). Clusters mid-deletion still count — they own DNS records until teardown finishes.
+- Clusters whose DNS was already published (`status.hostedClusterResult.apiEndpoint` set) are backfilled with `user` verbatim, the slug their names already use; `user` is not valid hex, so it never interacts with hash allocation.
+- Reports the `SlugComputed` condition. Deletion is never gated on a slug.
+
+Once every cluster carries a persisted slug, the transitional `user` fallback in the hc manifest builder will be removed.
 
 ### version-resolution
 
@@ -107,6 +121,7 @@ Reconciles `Cluster` resources. Builds and applies HostedCluster manifests to th
 1. Placement ready (`Status.PlacementResult.ManagementClusterName` set)
 2. Version resolution ready (`Status.VersionResolution` set)
 3. Version match (resolved version matches `Spec.Release.Version`)
+4. Slug allocated (`Spec.Slug` set; clusters wait behind `SlugNotComputed` until the slug-controller allocates or backfills one)
 
 Builds HyperShift HostedCluster manifests from the cluster spec (GCP platform fields, workload identity, service accounts, networking) and applies them via the transport layer. Tracks `ResourcesApplied`, `HostedClusterAvailable`, and `ApiCertificateReady` conditions.
 
@@ -199,6 +214,7 @@ controllers/
   nodepool/               # NodePool controller + manifest building
   nodepoolvrresolution/   # NodePool version-resolution controller
   placement/              # Placement controller + dynamic MC selector
+  slug/                   # DNS slug allocation controller
   versionresolution/      # Cluster catalog resolver + Cincinnati client used by version-sync
   util/                   # Shared packages (constants, errors, logger, setup)
   main.go                 # Root cobra command
@@ -216,6 +232,8 @@ make build
   --hc-dns-domains example.com,backup.example.com
 
 ./bin/gecko-controllers hc --log-level debug
+
+./bin/gecko-controllers slug
 
 # Common flags (all controllers)
 --log-level {debug,info,warn,error}   # default: info
