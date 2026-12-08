@@ -19,7 +19,8 @@ workers: 10
 # staged rollout can validate them before enforcement is activated.
 iamDispatchEnforcement: false
 
-# Full GAR repository resource name for worker Quay mirrors; empty leaves mirroring inactive.
+# Required GAR repository resource name for worker Quay mirrors:
+# projects/PROJECT/locations/LOCATION/repositories/REPO
 garQuayRepository: ""
 
 serviceAccount:

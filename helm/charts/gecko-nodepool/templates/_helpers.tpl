@@ -72,4 +72,8 @@ Validate required values.
 {{- if not (trim (toString .Values.image.tag)) -}}
 {{- fail "image.tag must be set (e.g. --set image.tag=abc1234)" -}}
 {{- end -}}
+{{- $garRepository := required "garQuayRepository must be set" .Values.garQuayRepository | toString -}}
+{{- if not (regexMatch "^projects/[a-z0-9-]+/locations/[a-z0-9-]+/repositories/[a-z0-9._-]+$" $garRepository) -}}
+{{- fail "garQuayRepository must be a full projects/PROJECT/locations/LOCATION/repositories/REPO name" -}}
+{{- end -}}
 {{- end }}
