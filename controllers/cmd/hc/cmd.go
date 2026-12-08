@@ -16,6 +16,7 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -60,6 +61,8 @@ func NewCommand(rf *setup.RootFlags) *cobra.Command {
 			if err := mgr.GetFieldIndexer().IndexField(ctx, &privatev1.NodePool{}, hc.NodePoolClusterIDField, nodePoolClusterID); err != nil {
 				return fmt.Errorf("index nodepools by cluster ID: %w", err)
 			}
+
+			t.WithMetrics(fstransport.NewMetrics(ctrlmetrics.Registry), fstransport.ControllerHC)
 
 			rec := hc.New(t, log, mgr.GetClient(), customerLabels, pullSecretStoreName, pullSecretGCPKey,
 				hc.WithSpannerEtcd(spannerEtcdEnabled)).

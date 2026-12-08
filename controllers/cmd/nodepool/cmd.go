@@ -11,6 +11,7 @@ import (
 	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
 
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 // NewCommand returns the nodepool subcommand.
@@ -35,6 +36,8 @@ func NewCommand(rf *setup.RootFlags) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("create manager: %w", err)
 			}
+
+			t.WithMetrics(fstransport.NewMetrics(ctrlmetrics.Registry), fstransport.ControllerNodePool)
 
 			rec := nodepool.New(t, log, mgr.GetClient()).
 				WithIAMDispatchEnforcement(iamEnforcement).

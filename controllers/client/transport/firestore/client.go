@@ -61,6 +61,8 @@ type Client struct {
 	log   logger.Logger
 	// dialOpts are extra grpc/firestore client options, used to inject emulator settings in tests.
 	dialOpts []option.ClientOption
+	// rec records desire write metrics; nil (the default) disables recording.
+	rec *recorder
 }
 
 // Ensure Client implements transport.Client.
@@ -76,6 +78,14 @@ func New(log logger.Logger, opts ...option.ClientOption) *Client {
 		log:      log,
 		dialOpts: opts,
 	}
+}
+
+// WithMetrics attaches desire-write metrics bound to a controller label
+// (ControllerHC or ControllerNodePool) and returns the client for chaining. Call
+// it once at startup, before any reconciler receives the client.
+func (c *Client) WithMetrics(m *Metrics, controller string) *Client {
+	c.rec = m.forController(controller)
+	return c
 }
 
 // clients returns (or lazily creates) the Firestore client pair for the given MC.
@@ -125,9 +135,13 @@ func (c *Client) Apply(ctx context.Context, targetCluster, groupKey string, mani
 		return nil, err
 	}
 
+	start := time.Now()
 	batch := mc.specs.BulkWriter(ctx)
 
-	var jobs []*firestore.BulkWriterJob
+	var writes []pendingWrite
+	// preErr is a failure before a write was enqueued. The loop stops at it, but
+	// documents already enqueued are still flushed and counted by settle below.
+	var preErr error
 
 	for _, raw := range manifests {
 		if len(raw) == 0 {
@@ -136,7 +150,8 @@ func (c *Client) Apply(ctx context.Context, targetCluster, groupKey string, mani
 
 		ref, unknownKind, err := parseManifest(raw)
 		if err != nil {
-			return nil, fmt.Errorf("firestore transport: Apply %s/%s: %w", targetCluster, groupKey, err)
+			preErr = fmt.Errorf("firestore transport: Apply %s/%s: %w", targetCluster, groupKey, err)
+			break
 		}
 		if unknownKind {
 			c.log.Infof(ctx, "firestore transport: Apply %s/%s: unknown Kind for resource %s/%s — using fallback pluralization, add it to kindToResource if incorrect", targetCluster, groupKey, ref.Namespace, ref.Name)
@@ -145,31 +160,37 @@ func (c *Client) Apply(ctx context.Context, targetCluster, groupKey string, mani
 		// Write ApplyDesire
 		applyID, applyData, err := buildApplyDesireDoc(groupKey, targetCluster, ref, raw)
 		if err != nil {
-			return nil, fmt.Errorf("firestore transport: Apply %s/%s build apply desire: %w", targetCluster, groupKey, err)
+			preErr = fmt.Errorf("firestore transport: Apply %s/%s build apply desire: %w", targetCluster, groupKey, err)
+			break
 		}
 		applyRef := mc.specs.Collection(collectionApplyDesires).Doc(applyID)
 		job, err := batch.Set(applyRef, applyData)
 		if err != nil {
-			return nil, fmt.Errorf("firestore transport: Apply %s/%s set apply desire: %w", targetCluster, groupKey, err)
+			preErr = fmt.Errorf("firestore transport: Apply %s/%s set apply desire: %w", targetCluster, groupKey, err)
+			break
 		}
-		jobs = append(jobs, job)
+		writes = append(writes, pendingWrite{kind: kindApply, wait: jobWait(job)})
 
 		// Write ReadDesire
 		readID, readData := buildReadDesireDoc(groupKey, targetCluster, ref)
 		readRef := mc.specs.Collection(collectionReadDesires).Doc(readID)
 		job, err = batch.Set(readRef, readData)
 		if err != nil {
-			return nil, fmt.Errorf("firestore transport: Apply %s/%s set read desire: %w", targetCluster, groupKey, err)
+			preErr = fmt.Errorf("firestore transport: Apply %s/%s set read desire: %w", targetCluster, groupKey, err)
+			break
 		}
-		jobs = append(jobs, job)
+		writes = append(writes, pendingWrite{kind: kindRead, wait: jobWait(job)})
 	}
 
-	batch.Flush()
-
-	for _, job := range jobs {
-		if _, err := job.Results(); err != nil {
-			return nil, fmt.Errorf("firestore transport: Apply %s/%s write error: %w", targetCluster, groupKey, err)
+	writeErr := settle(c.rec, batch.Flush, writes, start)
+	if preErr != nil {
+		if writeErr != nil {
+			c.log.Errorf(ctx, "firestore transport: Apply %s/%s write error while aborting on an earlier failure: %v", targetCluster, groupKey, writeErr)
 		}
+		return nil, preErr
+	}
+	if writeErr != nil {
+		return nil, fmt.Errorf("firestore transport: Apply %s/%s write error: %w", targetCluster, groupKey, writeErr)
 	}
 
 	c.log.Infof(ctx, "firestore transport: applied %d manifests for %s/%s", len(manifests), targetCluster, groupKey)
