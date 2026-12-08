@@ -69,6 +69,10 @@ func Build(input Input) ([][]byte, error) {
 		input.ControllerAvailabilityPolicy = "HighlyAvailable"
 	}
 	if input.Slug == "" {
+		// Transitional: clusters created before the slug-controller have no
+		// spec.slug; the slug-controller backfills "user" for them. Once every
+		// cluster carries a persisted slug, this fallback and the Input.Slug
+		// default can be removed (GCP-1572 phase 4 cleanup).
 		input.Slug = "user"
 	}
 
