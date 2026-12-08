@@ -40,10 +40,15 @@ garAccess:
   iamNamespace: gecko-system
 ```
 
-Regional Terraform publishes this name as the Argo root Helm value
-`gar_quay_repository`. Pass it as `garAccess.repository` to `gecko-gar-access`.
-Deploy the grant controller before the NodePool gate and use the same GAR
-repository for worker image routing.
+Regional Terraform publishes the full repository name as the Argo root Helm
+value `gar_quay_repository`. Pass the same value to both charts:
+
+- `gecko-gar-access`: set `garAccess.repository` for the GAR Reader grant.
+- `gecko-nodepool`: set `garQuayRepository` for the worker mirror. The chart
+  passes it as the required `--gar-quay-repository` controller flag.
+
+Roll out the grant controller and NodePool dispatch gate before enabling
+mirroring, so workers are granted access to the repository they pull from.
 
 `garAccess.iamNamespace` defaults to `gecko-system`. The namespace must already
 exist, support KCC, and outlive Clusters. Customer bootstrap remains separate work.
@@ -55,14 +60,13 @@ repository to the regional KCC Google service account:
 - `artifactregistry.repositories.setIamPolicy`
 
 No customer `compute.projects.get` or `iam.serviceAccounts.get` grant is required.
-Only the grant controller reads KCC and writes the Cluster grant condition.
-The NodePool controller needs no GAR configuration or KCC permissions.
 
 ## NodePool dispatch
 
-Before first dispatch the NodePool controller requires the parent Cluster's
-`GarReaderGrantAvailable=True` with an `observedGeneration` matching the
-Cluster's generation. A missing, stale, or false condition blocks dispatch.
+Before first dispatch, the NodePool controller checks the
+`GarReaderGrantAvailable` status condition that `gecko-gar-access` publishes on
+the parent Cluster. Dispatch waits until the condition is `True` and its
+`observedGeneration` matches the Cluster's current generation.
 `NodePoolAvailable` reports `GARReaderGrantPending` or
 `GARReaderGrantCheckFailed` while waiting.
 The private `GarReaderGrantAvailable` condition records the result of the
@@ -71,9 +75,9 @@ NodePool's gate check, not ongoing readiness after dispatch.
 An observed worker version, an acknowledged IAM dispatch, or persisted
 ApplyDesires count as started. A pending IAM receipt alone does not. Existing
 pools, including interrupted dispatches with ApplyDesires, continue without
-the gate. Deletion never reads KCC.
+the gate. Deletion also bypasses the gate.
 
-The gate accepts the lag between a KCC change and the Cluster status update.
+The Cluster condition reflects the last observation, not a live grant check.
 Gecko normally retains the grant while the Cluster exists, including during
 worker teardown. An out-of-band grant change or a stalled grant controller
 can leave an old `grantVerified` usable until status is refreshed.

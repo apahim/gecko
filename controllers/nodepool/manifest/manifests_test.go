@@ -11,6 +11,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
+const testGARQuayRepository = "projects/test-region-project/locations/us-central1/repositories/test-quay"
+
 func TestBuild_HappyPath(t *testing.T) {
 	input := Input{
 		NodePoolID:         "np-001",
@@ -26,6 +28,7 @@ func TestBuild_HappyPath(t *testing.T) {
 		DiskSizeGB:         200,
 		DiskType:           "pd-standard",
 		ReleaseImage:       "quay.io/openshift-release-dev/ocp-release:4.16.0-x86_64",
+		GARQuayRepository:  testGARQuayRepository,
 	}
 
 	manifests, err := Build(input)
@@ -82,6 +85,7 @@ func TestBuild_ZoneFallback(t *testing.T) {
 		GCPRegion:          "us-west1",
 		Zone:               "", // should fall back
 		ReleaseImage:       "quay.io/openshift-release-dev/ocp-release:4.16.0-x86_64",
+		GARQuayRepository:  testGARQuayRepository,
 	}
 
 	manifests, err := Build(input)
@@ -105,6 +109,7 @@ func TestBuild_DiskDefaults(t *testing.T) {
 		ClusterName:        "cl",
 		GCPRegion:          "us-east1",
 		ReleaseImage:       "quay.io/openshift-release-dev/ocp-release:4.16.0-x86_64",
+		GARQuayRepository:  testGARQuayRepository,
 		// DiskSizeGB, DiskType, MachineType intentionally zero/empty
 	}
 
@@ -133,7 +138,7 @@ func TestBuild_WorkerGARConfig(t *testing.T) {
 		ClusterName:        "cl",
 		GCPRegion:          "us-central1",
 		ReleaseImage:       "quay.io/openshift-release-dev/ocp-release:4.16.0-x86_64",
-		GARQuayRepository:  "projects/test-region-project/locations/us-central1/repositories/test-quay",
+		GARQuayRepository:  testGARQuayRepository,
 	}
 
 	manifests, err := Build(input)
@@ -179,28 +184,23 @@ func TestBuild_WorkerGARConfig(t *testing.T) {
 	require.Contains(t, string(wrapper), `if [ "$registry" != "us-central1-docker.pkg.dev" ]; then`)
 }
 
-func TestCredentialHelperConfig_NoRepository(t *testing.T) {
-	configMap, err := credentialHelperConfig("clusters-cid", "np-count", "")
-	require.NoError(t, err)
-
-	var config struct {
-		Spec struct {
-			Config struct {
-				Storage struct {
-					Files []struct {
-						Path string `json:"path"`
-					} `json:"files"`
-				} `json:"storage"`
-			} `json:"config"`
-		} `json:"spec"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(configMap.Data["config"]), &config))
-	require.Len(t, config.Spec.Config.Storage.Files, 1)
-	require.Equal(t, "/usr/local/bin/docker-credential-gcp", config.Spec.Config.Storage.Files[0].Path)
-}
-
 func TestBuild_InvalidGARRepository(t *testing.T) {
-	manifests, err := Build(Input{GARQuayRepository: "us-central1-docker.pkg.dev/test-region-project/test-quay"})
-	require.ErrorContains(t, err, "GAR repository must be projects/PROJECT/locations/LOCATION/repositories/REPOSITORY")
-	require.Empty(t, manifests)
+	for _, tc := range []struct {
+		name       string
+		repository string
+		want       string
+	}{
+		{name: "missing", want: "GAR repository must be set"},
+		{
+			name:       "registry URL",
+			repository: "us-central1-docker.pkg.dev/test-region-project/test-quay",
+			want:       "GAR repository must be projects/PROJECT/locations/LOCATION/repositories/REPOSITORY",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manifests, err := Build(Input{GARQuayRepository: tc.repository})
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, manifests)
+		})
+	}
 }

@@ -297,6 +297,8 @@ func nodePoolResourceKey(cluster *privatev1.Cluster, np *privatev1.NodePool) str
 	return fmt.Sprintf("hypershift.openshift.io/v1beta1/nodepools/clusters-%s/%s", cluster.UID, np.Name)
 }
 
+const testGARQuayRepository = "projects/test-region-project/locations/us-central1/repositories/test-quay"
+
 // buildReconciler wires up a nodepool Reconciler with injectable errors.
 func buildReconciler(
 	t *testing.T,
@@ -313,7 +315,7 @@ func buildReconciler(
 		clsGetErr:    clsGetErr,
 		statusWriter: &mockStatusWriter{updateErr: statusErr},
 	}
-	return New(tr, newTestLogger(t), storeClient), storeClient
+	return New(tr, newTestLogger(t), storeClient).WithGARQuayRepository(testGARQuayRepository), storeClient
 }
 
 // ---------------------------------------------------------------------------
@@ -876,7 +878,6 @@ func TestSetWaitingNPConditionsPreservesUpgradeStatus(t *testing.T) {
 func TestReconcile_WorkerGARRepository(t *testing.T) {
 	tr := mock.New()
 	r, _ := buildReconciler(t, testNodePool("4.16.0"), testCluster(true, true), tr, nil, nil, nil)
-	r.WithGARQuayRepository("projects/test-region-project/locations/us-central1/repositories/test-quay")
 
 	_, err := r.Reconcile(context.Background(), npReq("cluster-test", "np-test"))
 	require.NoError(t, err)

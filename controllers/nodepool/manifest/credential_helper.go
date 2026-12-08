@@ -18,7 +18,24 @@ var credentialHelper []byte
 
 var garRepositoryName = regexp.MustCompile(`^projects/([a-z0-9-]+)/locations/([a-z0-9-]+)/repositories/([a-z0-9._-]+)$`)
 
-// credentialHelperConfig installs the worker helper and configures it when a GAR repository is selected.
+// ValidateGARQuayRepository checks the required GAR resource name used for worker Quay mirrors.
+func ValidateGARQuayRepository(repository string) error {
+	_, _, _, err := parseGARQuayRepository(repository)
+	return err
+}
+
+func parseGARQuayRepository(repository string) (project, location, name string, err error) {
+	if repository == "" {
+		return "", "", "", errors.New("GAR repository must be set")
+	}
+	parts := garRepositoryName.FindStringSubmatch(repository)
+	if parts == nil {
+		return "", "", "", errors.New("GAR repository must be projects/PROJECT/locations/LOCATION/repositories/REPOSITORY")
+	}
+	return parts[1], parts[2], parts[3], nil
+}
+
+// credentialHelperConfig installs the worker credential helper and GAR mirror configuration.
 func credentialHelperConfig(namespace, nodePoolName, garQuayRepository string) (*corev1.ConfigMap, error) {
 	mirrorFiles, err := garMirrorFiles(garQuayRepository)
 	if err != nil {
@@ -67,15 +84,12 @@ func workerFile(path string, mode int, contents []byte) map[string]any {
 }
 
 func garMirrorFiles(repository string) ([]map[string]any, error) {
-	if repository == "" {
-		return nil, nil
+	project, location, name, err := parseGARQuayRepository(repository)
+	if err != nil {
+		return nil, err
 	}
-	parts := garRepositoryName.FindStringSubmatch(repository)
-	if parts == nil {
-		return nil, errors.New("GAR repository must be projects/PROJECT/locations/LOCATION/repositories/REPOSITORY")
-	}
-	host := parts[2] + "-docker.pkg.dev"
-	mirror := fmt.Sprintf("%s/%s/%s/openshift-release-dev", host, parts[1], parts[3])
+	host := location + "-docker.pkg.dev"
+	mirror := fmt.Sprintf("%s/%s/%s/openshift-release-dev", host, project, name)
 
 	// Podman and CRI-O share this worker drop-in. Keep existing auth-file
 	// credentials first, and block the Quay source only for this namespace.
