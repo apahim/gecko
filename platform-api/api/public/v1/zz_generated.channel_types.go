@@ -33,8 +33,10 @@ type ChannelList struct {
 // ChannelSpec contains platform-managed controls for a channel group.
 type ChannelSpec struct {
 
-	// InstallDefaultVersion is the exact release selected when a client does
-	// not provide a version during cluster creation.
+	// installDefaultVersion advertises the recommended release for this Channel.
+	// It may be a major.minor release line or a complete semantic version,
+	// including a prerelease. Clients must explicitly provide release.version
+	// when creating a Cluster; this field does not supply an omitted version.
 
 	// +required
 	// +kubebuilder:validation:MinLength=1

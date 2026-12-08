@@ -113,6 +113,35 @@ func TestChannelPublicSpecOnlyExposesInstallDefault(t *testing.T) {
 	}
 }
 
+func TestChannelSchemaDefaultsSupportReleaseLinesAndExactPins(t *testing.T) {
+	for _, value := range []string{"5.0", "5.0.7", "5.0.0-ec.6", "5.0.0-0.nightly-2026-10-04-051631"} {
+		t.Run(value, func(t *testing.T) {
+			private := channelForSchemaTest()
+			private.Spec.InstallDefaultVersion = value
+			var public publicv1.Channel
+			if err := publicv1.Convert_Channel_PrivateToPublic(&private, &public, nil); err != nil {
+				t.Fatal(err)
+			}
+			if public.Spec.InstallDefaultVersion != value {
+				t.Fatalf("public default = %q, want %q", public.Spec.InstallDefaultVersion, value)
+			}
+			for _, tc := range []struct {
+				name, schema string
+				object       any
+			}{
+				{"private", privatev1.ChannelSchemaYAML, private},
+				{"public", publicv1.ChannelSchemaYAML, public},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					if errs := newChannelSchemaProcessor(t, tc.schema).Process(t.Context(), channelAsMap(t, tc.object), nil); len(errs) != 0 {
+						t.Fatalf("default %q failed schema validation: %v", value, errs)
+					}
+				})
+			}
+		})
+	}
+}
+
 func newChannelSchemaProcessor(t *testing.T, schemaYAML string) *pkgschema.Processor {
 	t.Helper()
 	var propsV1 apiextv1.JSONSchemaProps
@@ -176,7 +205,7 @@ func TestChannelDefaultAvailabilityIsPrivate(t *testing.T) {
 				ObservedGeneration: 3,
 				LastTransitionTime: metav1.NewTime(time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)),
 				Reason:             "CatalogEvaluated",
-				Message:            "Availability of the pinned install default in the synchronized catalog.",
+				Message:            "Availability of the configured install default in the synchronized catalog.",
 			}}
 			// The API's runtime converter applies the condition allowlist after
 			// field filtering. Generated type conversion alone does not do this.

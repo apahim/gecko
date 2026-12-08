@@ -38,13 +38,15 @@ type ChannelList struct {
 type ChannelSpec struct {
 	// MinimumSupportedVersion is the oldest major.minor release line included
 	// in this Channel's version catalog, for example 4.22 or 4.24. It is independent
-	// of fleet upgrade authorization and the pinned installation default.
+	// of fleet upgrade authorization and the advertised installation default.
 	// +required
 	// +kubebuilder:validation:Pattern=`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`
 	MinimumSupportedVersion string `json:"minimumSupportedVersion"`
 
-	// InstallDefaultVersion is the exact release selected when a client does
-	// not provide a version during cluster creation.
+	// installDefaultVersion advertises the recommended release for this Channel.
+	// It may be a major.minor release line or a complete semantic version,
+	// including a prerelease. Clients must explicitly provide release.version
+	// when creating a Cluster; this field does not supply an omitted version.
 	// +orlop:public
 	// +required
 	// +kubebuilder:validation:MinLength=1
@@ -57,8 +59,8 @@ type ChannelSpec struct {
 	FleetMinorVersion string `json:"fleetMinorVersion"`
 }
 
-// ChannelDefaultVersionAvailable reports whether the pinned install default is
-// present in this Channel's latest successfully synchronized release catalog.
+// ChannelDefaultVersionAvailable reports whether the default installation version
+// matches a release in this Channel's latest successfully synchronized catalog.
 // True means present, False means absent after a successful sync, and Unknown
 // means availability could not be determined. A missing condition is unevaluated.
 // Consumers must check observedGeneration after spec changes. An unavailable
