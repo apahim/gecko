@@ -25,6 +25,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+const testGARQuayRepository = "projects/test-region-project/locations/us-central1/repositories/test-quay"
+
 type uncertainTransport struct{ *mock.Client }
 
 func (tr *uncertainTransport) Apply(ctx context.Context, target, group string, manifests [][]byte) (*transport.Status, error) {
@@ -53,7 +55,7 @@ func pipelineControllers(t *testing.T, c client.Client) (*nodepoolvrresolution.R
 	log, err := logger.NewLogger(logger.Config{Level: "error", Format: logger.FormatText, Component: "test"})
 	require.NoError(t, err)
 	tr := mock.New()
-	return nodepoolvrresolution.NewReconciler(log, c), installer.New(tr, log, c), tr
+	return nodepoolvrresolution.NewReconciler(log, c), installer.New(tr, log, c).WithGARQuayRepository(testGARQuayRepository), tr
 }
 
 func appliedImage(t *testing.T, tr *mock.Client) string {
@@ -164,7 +166,7 @@ func TestDispatchErrorDoesNotUnlockAnUncertainUpgrade(t *testing.T) {
 	vr, _, tr := pipelineControllers(t, c)
 	log, err := logger.NewLogger(logger.Config{Level: "error", Format: logger.FormatText, Component: "test"})
 	require.NoError(t, err)
-	install := installer.New(&uncertainTransport{Client: tr}, log, c)
+	install := installer.New(&uncertainTransport{Client: tr}, log, c).WithGARQuayRepository(testGARQuayRepository)
 	reconcilePool(t, r)
 	_, err = vr.Reconcile(t.Context(), poolRequest())
 	require.NoError(t, err)
