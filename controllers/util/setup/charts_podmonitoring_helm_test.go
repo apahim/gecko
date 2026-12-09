@@ -1,0 +1,293 @@
+package setup_test
+
+// This file shares renderChart and controllerCharts with the Phase 3 metrics
+// port test and pins the D-01/D-02/D-06/D-07 GMP collection contract for every
+// controller chart: one values-gated PodMonitoring per chart, selecting that
+// chart's own pods on the named container port metrics, with one identical
+// metricRelabeling keep rule.
+//
+// Prometheus relabel regexes are fully anchored, so the trailing .* inside the
+// group is required: a bare prefix list would drop every series in production
+// (Phase 2 finding). The HELM_BIN-gated tests skip under make test and in CI,
+// so TestControllerKeepFilterRegex and TestPodMonitoringTemplateSource always
+// run and pin the contract from the template sources without Helm.
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	appsv1 "k8s.io/api/apps/v1"
+
+	"sigs.k8s.io/yaml"
+)
+
+// controllerKeepFilterRegex is the one keep regex every controller
+// PodMonitoring carries (D-05, D-06, D-07).
+const controllerKeepFilterRegex = `^(?:(gecko_|replication_|controller_runtime_|workqueue_|rest_client_|go_|process_).*)$`
+
+// podMonitoringGate is the required first line of every controller
+// podmonitoring.yaml (D-02): nothing renders unless a region overlay opts in.
+const podMonitoringGate = `{{- if .Values.podMonitoring.enabled }}`
+
+// podMonitoringChart is one chart under the PodMonitoring contract. sets are
+// extra key=value values the chart needs for its Deployment to render.
+type podMonitoringChart struct {
+	name string
+	sets []string
+}
+
+var podMonitoringCharts = []podMonitoringChart{
+	{name: "gecko-hc"},
+}
+
+// podMonitoring is the strict shape of a controller PodMonitoring. Decoding
+// with yaml.UnmarshalStrict makes any extra field (scheme, tls, namespace,
+// targetLabels) a test failure.
+type podMonitoring struct {
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Metadata   struct {
+		Name   string            `json:"name"`
+		Labels map[string]string `json:"labels"`
+	} `json:"metadata"`
+	Spec struct {
+		Selector struct {
+			MatchLabels map[string]string `json:"matchLabels"`
+		} `json:"selector"`
+		Endpoints []struct {
+			Port             string `json:"port"`
+			Interval         string `json:"interval"`
+			MetricRelabeling []struct {
+				Action       string   `json:"action"`
+				Regex        string   `json:"regex"`
+				SourceLabels []string `json:"sourceLabels"`
+			} `json:"metricRelabeling"`
+		} `json:"endpoints"`
+	} `json:"spec"`
+}
+
+// docsOfKind returns the documents of a multi-document render whose top-level
+// kind line is kind.
+func docsOfKind(out []byte, kind string) [][]byte {
+	kindLine := regexp.MustCompile(`(?m)^kind:\s*` + regexp.QuoteMeta(kind) + `\s*$`)
+	var docs [][]byte
+	for _, doc := range bytes.Split(out, []byte("\n---")) {
+		if kindLine.Match(doc) {
+			docs = append(docs, doc)
+		}
+	}
+	return docs
+}
+
+func chartTemplatePath(chart, file string) string {
+	return filepath.Join("..", "..", "..", "helm", "charts", chart, "templates", file)
+}
+
+// selectorHelperPattern matches a matchLabels: line directly followed by the
+// chart's own selectorLabels include, so a PodMonitoring selector and a
+// Deployment spec.selector rendered by the same helper of the same chart match
+// the same pattern, and a stale prefix copied from another chart does not.
+func selectorHelperPattern(chart string) *regexp.Regexp {
+	include := regexp.QuoteMeta(`{{- include "` + chart + `.selectorLabels" . | nindent 6 }}`)
+	return regexp.MustCompile(`matchLabels:[ \t]*\n[ \t]*` + include)
+}
+
+func TestControllerKeepFilterRegex(t *testing.T) {
+	re := regexp.MustCompile(controllerKeepFilterRegex)
+
+	keep := []string{
+		"gecko_clusters",
+		"gecko_nodepools_conditions",
+		"gecko_version_sync_errors_total",
+		"gecko_desire_write_duration_seconds_bucket",
+		"replication_events_published_total",
+		"controller_runtime_reconcile_total",
+		"workqueue_depth",
+		"rest_client_requests_total",
+		"rest_client_request_duration_seconds_bucket",
+		"go_goroutines",
+		"process_cpu_seconds_total",
+	}
+	for _, name := range keep {
+		assert.True(t, re.MatchString(name), "keep filter must retain %s", name)
+	}
+
+	drop := []string{
+		"certwatcher_read_certificate_total",
+		"leader_election_master_status",
+		"kube_state_metrics_labels_total",
+		"apiserver_request_total",
+		"promhttp_metric_handler_requests_total",
+		"my_gecko_metric",
+		"gecko",
+	}
+	for _, name := range drop {
+		assert.False(t, re.MatchString(name), "keep filter must drop %s", name)
+	}
+
+	// The regex is a hardcoded literal in every template, with no values
+	// override, so a values typo can never widen collection (D-06).
+	for _, c := range podMonitoringCharts {
+		t.Run(c.name, func(t *testing.T) {
+			content, err := os.ReadFile(chartTemplatePath(c.name, "podmonitoring.yaml"))
+			require.NoError(t, err)
+			text := string(content)
+			assert.Equal(t, 1, strings.Count(text, "regex: "+controllerKeepFilterRegex+"\n"),
+				"%s must carry the keep regex line exactly once", c.name)
+			assert.Equal(t, 1, strings.Count(text, "regex:"),
+				"%s must carry exactly one regex key", c.name)
+		})
+	}
+}
+
+// TestPodMonitoringTemplateSource pins the COLL-01 contract from the template
+// and values sources with no Helm binary. CI and make test never set
+// HELM_BIN, so this test is what makes a broken selector, name, port, gate or
+// values default fail CI; the render tests prove the same contract on real
+// Helm output locally.
+func TestPodMonitoringTemplateSource(t *testing.T) {
+	for _, c := range podMonitoringCharts {
+		t.Run(c.name, func(t *testing.T) {
+			chart := c.name
+			pmBytes, err := os.ReadFile(chartTemplatePath(chart, "podmonitoring.yaml"))
+			require.NoError(t, err)
+			depBytes, err := os.ReadFile(chartTemplatePath(chart, "deployment.yaml"))
+			require.NoError(t, err)
+			valuesBytes, err := os.ReadFile(filepath.Join("..", "..", "..", "helm", "charts", chart, "values.yaml"))
+			require.NoError(t, err)
+			pm, dep := string(pmBytes), string(depBytes)
+
+			// (a) gate: nothing renders outside the values gate (D-02).
+			assert.True(t, strings.HasPrefix(pm, podMonitoringGate+"\n"),
+				"podmonitoring.yaml must start with the gate line")
+			assert.True(t, strings.HasSuffix(strings.TrimSpace(pm), "{{- end }}"),
+				"podmonitoring.yaml must end with the gate's end")
+
+			// (b) name and labels equal the Deployment's (D-01).
+			nameLine := `name: {{ include "` + chart + `.fullname" . }}`
+			labelsInclude := `{{- include "` + chart + `.labels" . | nindent 4 }}`
+			for file, src := range map[string]string{"podmonitoring.yaml": pm, "deployment.yaml": dep} {
+				assert.Contains(t, src, nameLine, "%s name must use the chart fullname helper", file)
+				assert.Contains(t, src, labelsInclude, "%s labels must use the chart labels helper", file)
+			}
+
+			// (c) selector comes from the same helper of the same chart.
+			selector := selectorHelperPattern(chart)
+			assert.True(t, selector.MatchString(pm), "PodMonitoring matchLabels must use %s.selectorLabels", chart)
+			assert.True(t, selector.MatchString(dep), "Deployment matchLabels must use %s.selectorLabels", chart)
+
+			// (d) endpoint shape over non-comment lines (D-01, D-04, D-06).
+			var portLines []string
+			counts := map[string]int{}
+			for _, raw := range strings.Split(pm, "\n") {
+				line := strings.TrimSpace(raw)
+				if line == "" || strings.HasPrefix(line, "#") {
+					continue
+				}
+				if strings.HasPrefix(line, "- port:") || strings.HasPrefix(line, "port:") {
+					portLines = append(portLines, line)
+				}
+				for _, forbidden := range []string{"scheme:", "tls:", "namespace:", "targetLabels:"} {
+					assert.False(t, strings.HasPrefix(line, forbidden), "unexpected %q key: %s", forbidden, line)
+				}
+				counts[line]++
+			}
+			assert.Equal(t, []string{"- port: metrics"}, portLines)
+			assert.Equal(t, 1, counts["interval: {{ .Values.podMonitoring.interval }}"])
+			assert.Equal(t, 1, counts["- action: keep"])
+			assert.Equal(t, 1, counts["sourceLabels: [__name__]"])
+
+			// (e) the Deployment declares the target port (Phase 3 D-15).
+			metricsPort := regexp.MustCompile(`(?m)^[ \t]*- name: metrics\n[ \t]*containerPort: 8080[ \t]*$`)
+			assert.True(t, metricsPort.MatchString(dep), "Deployment must declare container port metrics on 8080")
+
+			// (f) values default off, 30s interval (D-02, D-04).
+			var values struct {
+				PodMonitoring *struct {
+					Enabled  bool   `json:"enabled"`
+					Interval string `json:"interval"`
+				} `json:"podMonitoring"`
+			}
+			require.NoError(t, yaml.Unmarshal(valuesBytes, &values))
+			require.NotNil(t, values.PodMonitoring, "values.yaml must declare podMonitoring")
+			assert.False(t, values.PodMonitoring.Enabled)
+			assert.Equal(t, "30s", values.PodMonitoring.Interval)
+		})
+	}
+}
+
+func TestPodMonitoringAbsentByDefault(t *testing.T) {
+	for _, c := range podMonitoringCharts {
+		t.Run(c.name, func(t *testing.T) {
+			out := renderChart(t, c.name, false, c.sets...)
+			assert.Len(t, docsOfKind(out, "Deployment"), 1)
+			assert.Empty(t, docsOfKind(out, "PodMonitoring"))
+		})
+	}
+}
+
+func TestPodMonitoringContract(t *testing.T) {
+	for _, c := range podMonitoringCharts {
+		t.Run(c.name, func(t *testing.T) {
+			sets := append(append([]string{}, c.sets...), "podMonitoring.enabled=true")
+			out := renderChart(t, c.name, false, sets...)
+
+			deps := docsOfKind(out, "Deployment")
+			require.Len(t, deps, 1)
+			var dep appsv1.Deployment
+			require.NoError(t, yaml.UnmarshalStrict(deps[0], &dep))
+
+			pms := docsOfKind(out, "PodMonitoring")
+			require.Len(t, pms, 1)
+			var pm podMonitoring
+			require.NoError(t, yaml.UnmarshalStrict(pms[0], &pm))
+
+			assert.Equal(t, "monitoring.googleapis.com/v1", pm.APIVersion)
+			assert.Equal(t, "PodMonitoring", pm.Kind)
+			assert.Equal(t, dep.Name, pm.Metadata.Name)
+			assert.Equal(t, dep.Labels, pm.Metadata.Labels)
+
+			require.NotNil(t, dep.Spec.Selector)
+			assert.NotEmpty(t, pm.Spec.Selector.MatchLabels)
+			assert.Equal(t, dep.Spec.Selector.MatchLabels, pm.Spec.Selector.MatchLabels)
+			for k, v := range pm.Spec.Selector.MatchLabels {
+				assert.Equal(t, v, dep.Spec.Template.Labels[k], "selector pair %s must be in the pod template labels", k)
+			}
+
+			require.Len(t, pm.Spec.Endpoints, 1)
+			ep := pm.Spec.Endpoints[0]
+			assert.Equal(t, "metrics", ep.Port)
+			var targetPorts []string
+			for _, container := range dep.Spec.Template.Spec.Containers {
+				for _, p := range container.Ports {
+					if p.ContainerPort == 8080 {
+						targetPorts = append(targetPorts, p.Name)
+					}
+				}
+			}
+			assert.Contains(t, targetPorts, ep.Port)
+			assert.Equal(t, "30s", ep.Interval)
+
+			require.Len(t, ep.MetricRelabeling, 1)
+			rule := ep.MetricRelabeling[0]
+			assert.Equal(t, "keep", rule.Action)
+			assert.Equal(t, []string{"__name__"}, rule.SourceLabels)
+			assert.Equal(t, controllerKeepFilterRegex, rule.Regex)
+
+			override := append(append([]string{}, sets...), "podMonitoring.interval=15s")
+			var overridden podMonitoring
+			overriddenDocs := docsOfKind(renderChart(t, c.name, false, override...), "PodMonitoring")
+			require.Len(t, overriddenDocs, 1)
+			require.NoError(t, yaml.UnmarshalStrict(overriddenDocs[0], &overridden))
+			require.Len(t, overridden.Spec.Endpoints, 1)
+			assert.Equal(t, "15s", overridden.Spec.Endpoints[0].Interval)
+		})
+	}
+}
