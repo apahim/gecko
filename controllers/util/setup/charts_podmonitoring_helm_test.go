@@ -26,6 +26,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	"sigs.k8s.io/yaml"
@@ -420,7 +421,23 @@ func TestNodePoolUpgradeNetworkPolicyMetrics(t *testing.T) {
 		spec := policies[0].Spec
 
 		require.Len(t, spec.Ingress, 1)
-		assert.Empty(t, spec.Ingress[0].From, "the metrics rule must not restrict or name peers")
+		// The scrape is admitted only from the GMP collector: its namespace
+		// (GKE managed collection runs in gke-gmp-system, the self-managed
+		// operator in gmp-system) AND its pod label, in one peer. No ipBlock,
+		// no namespace-only or pod-only peer.
+		require.Len(t, spec.Ingress[0].From, 1, "exactly one peer: the GMP collector")
+		peer := spec.Ingress[0].From[0]
+		assert.Nil(t, peer.IPBlock)
+		require.NotNil(t, peer.NamespaceSelector, "the peer must be restricted to the collector namespace")
+		assert.Empty(t, peer.NamespaceSelector.MatchLabels)
+		assert.Equal(t, []metav1.LabelSelectorRequirement{{
+			Key:      "kubernetes.io/metadata.name",
+			Operator: metav1.LabelSelectorOpIn,
+			Values:   []string{"gke-gmp-system", "gmp-system"},
+		}}, peer.NamespaceSelector.MatchExpressions)
+		require.NotNil(t, peer.PodSelector, "the peer must be restricted to the collector pods")
+		assert.Equal(t, map[string]string{"app.kubernetes.io/name": "collector"}, peer.PodSelector.MatchLabels)
+		assert.Empty(t, peer.PodSelector.MatchExpressions)
 		require.Len(t, spec.Ingress[0].Ports, 1)
 		port := spec.Ingress[0].Ports[0]
 		require.NotNil(t, port.Protocol)
@@ -508,7 +525,23 @@ func TestNodePoolUpgradeNetworkPolicySource(t *testing.T) {
 		}
 		return out
 	}
-	assert.Equal(t, []string{"ingress:", "- ports:", "- protocol: TCP", "port: 8080"}, body(gateAt, elseAt))
+	assert.Equal(t, []string{
+		"ingress:",
+		"- from:",
+		"- namespaceSelector:",
+		"matchExpressions:",
+		"- key: kubernetes.io/metadata.name",
+		"operator: In",
+		"values:",
+		"- gke-gmp-system",
+		"- gmp-system",
+		"podSelector:",
+		"matchLabels:",
+		"app.kubernetes.io/name: collector",
+		"ports:",
+		"- protocol: TCP",
+		"port: 8080",
+	}, body(gateAt, elseAt))
 	assert.Equal(t, []string{"ingress: []"}, body(elseAt, endAt))
 
 	for i, l := range trimmed {
