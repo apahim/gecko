@@ -219,8 +219,9 @@ func (c *Controller) fetchCIVersions(ctx context.Context, channels []privatev1.C
 	return versions, nil
 }
 
-// reportDefaults never changes the operator's pinned default. A default must
-// belong to its own Channel, not merely exist elsewhere in the catalog.
+// reportDefaults checks for releases matching the default installation version.
+// A matching release must belong to its own Channel, not merely exist elsewhere
+// in the catalog. The configured default is never changed by synchronization.
 func (c *Controller) reportDefaults(ctx context.Context, log logger.Logger, channels []privatev1.Channel, desired map[string]privatev1.VersionSpec, failureReason string) {
 	for i := range channels {
 		channel := &channels[i]
@@ -235,11 +236,14 @@ func (c *Controller) reportDefaults(ctx context.Context, log logger.Logger, chan
 		if failureReason == "" {
 			condition.Status = metav1.ConditionFalse
 			condition.Reason = "DefaultVersionUnavailable"
-			condition.Message = fmt.Sprintf("Pinned default %q is not in this Channel's synchronized catalog", channel.Spec.InstallDefaultVersion)
-			if spec, ok := desired[channel.Spec.InstallDefaultVersion]; ok && containsString(spec.ChannelGroups, channel.Name) {
-				condition.Status = metav1.ConditionTrue
-				condition.Reason = "DefaultVersionAvailable"
-				condition.Message = fmt.Sprintf("Pinned default %q is in this Channel's synchronized catalog", channel.Spec.InstallDefaultVersion)
+			condition.Message = fmt.Sprintf("Default version %q has no matching releases in this Channel's synchronized catalog", channel.Spec.InstallDefaultVersion)
+			for version, spec := range desired {
+				if privatev1.ReleaseMatches(channel.Spec.InstallDefaultVersion, version) && containsString(spec.ChannelGroups, channel.Name) {
+					condition.Status = metav1.ConditionTrue
+					condition.Reason = "DefaultVersionAvailable"
+					condition.Message = fmt.Sprintf("Default version %q has matching releases in this Channel's synchronized catalog", channel.Spec.InstallDefaultVersion)
+					break
+				}
 			}
 		}
 		meta.SetStatusCondition(&channel.Status.Conditions, condition)

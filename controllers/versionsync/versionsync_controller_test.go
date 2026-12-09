@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // mockStatusWriter discards status; status persistence is covered by ci_sync_test.go.
@@ -679,4 +680,61 @@ func TestApplyTemplateReadFailurePreservesPinsAndBlocksAging(t *testing.T) {
 		}
 	}
 	assert.Empty(t, store.deleted, "failed template reads must block destructive stale-Version aging")
+}
+
+// Default availability is shared by Cincinnati and release-controller sources.
+func TestDefaultAvailabilitySupportsReleaseLinesAndExactPins(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		defaultVersion string
+		version        string
+		group          string
+		failureReason  string
+		want           metav1.ConditionStatus
+	}{
+		{name: "release line", defaultVersion: "5.0", version: "5.0.7", group: "stable", want: metav1.ConditionTrue},
+		{name: "release line with prerelease", defaultVersion: "5.0", version: "5.0.0-ec.6", group: "stable", want: metav1.ConditionTrue},
+		{name: "different release line", defaultVersion: "5.0", version: "5.1.0", group: "stable", want: metav1.ConditionFalse},
+		{name: "release line in another channel", defaultVersion: "5.0", version: "5.0.7", group: "nightly", want: metav1.ConditionFalse},
+		{name: "empty catalog", defaultVersion: "5.0", want: metav1.ConditionFalse},
+		{name: "malformed release", defaultVersion: "5.0", version: "not-a-release", group: "stable", want: metav1.ConditionFalse},
+		{name: "exact pin", defaultVersion: "5.0.7", version: "5.0.7", group: "stable", want: metav1.ConditionTrue},
+		{name: "exact pin does not float", defaultVersion: "5.0.7", version: "5.0.8", group: "stable", want: metav1.ConditionFalse},
+		{name: "exact prerelease pin", defaultVersion: "5.0.0-0.nightly-2026-10-04-051631", version: "5.0.0-0.nightly-2026-10-04-051631", group: "stable", want: metav1.ConditionTrue},
+		{name: "exact pin in another channel", defaultVersion: "5.0.7", version: "5.0.7", group: "nightly", want: metav1.ConditionFalse},
+		{name: "fetch failed", defaultVersion: "5.0", failureReason: "FetchFailed", want: metav1.ConditionUnknown},
+		{name: "apply failed", defaultVersion: "5.0", failureReason: "ApplyFailed", want: metav1.ConditionUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			channel := testChannel("stable", "5.0")
+			channel.Generation = 3
+			channel.Spec.InstallDefaultVersion = tc.defaultVersion
+			scheme := runtime.NewScheme()
+			require.NoError(t, privatev1.AddToScheme(scheme))
+			store := fake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&privatev1.Channel{}).WithObjects(&channel).Build()
+			controller := &Controller{apiClient: store}
+			desired := map[string]privatev1.VersionSpec{}
+			if tc.version != "" {
+				desired[tc.version] = privatev1.VersionSpec{ReleaseImage: "image", ChannelGroups: []string{tc.group}}
+			}
+			controller.reportDefaults(t.Context(), newTestLogger(t), []privatev1.Channel{channel}, desired, tc.failureReason)
+			var after privatev1.Channel
+			require.NoError(t, store.Get(t.Context(), client.ObjectKeyFromObject(&channel), &after))
+			condition := meta.FindStatusCondition(after.Status.Conditions, privatev1.ChannelDefaultVersionAvailable)
+			require.NotNil(t, condition)
+			assert.Equal(t, tc.want, condition.Status)
+			assert.Equal(t, channel.Generation, condition.ObservedGeneration)
+			assert.Equal(t, channel.Spec, after.Spec)
+			if tc.failureReason != "" {
+				assert.Equal(t, tc.failureReason, condition.Reason)
+			}
+
+			// Re-observing the same catalog preserves status and transition time.
+			controller.reportDefaults(t.Context(), newTestLogger(t), []privatev1.Channel{after}, desired, tc.failureReason)
+			var repeated privatev1.Channel
+			require.NoError(t, store.Get(t.Context(), client.ObjectKeyFromObject(&channel), &repeated))
+			assert.Equal(t, after, repeated)
+		})
+	}
 }

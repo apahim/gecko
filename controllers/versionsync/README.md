@@ -14,8 +14,16 @@ The controller selects one source for the environment:
   determines architecture; `--arch` applies only to Cincinnati.
 
 Helm exposes `source.type` and `source.url`. Channel definitions need only their
-name, `minimumSupportedVersion`, `fleetMinorVersion`, and pinned `installDefaultVersion`. There is no separate
-stream list or built-in set of Channel names.
+name, `minimumSupportedVersion`, `fleetMinorVersion`, and `installDefaultVersion`.
+The minimum and fleet settings are always major.minor values. The installation
+default is advertised metadata: cluster creation still requires an explicit
+`release.version`, and the current CLI requires `--version`. The default may be a
+major.minor release line (for example `5.0`) or an exact release, including a
+prerelease. A client explicitly using the advertised release line for
+`release.version` gets the newest eligible patch through the existing cluster
+release normalization. Environment-specific values are owned by `gcp-hcp-infra`;
+production can advertise a release line while stage and integration retain exact
+defaults. There is no separate stream list or built-in set of Channel names.
 
 ## CI discovery
 
@@ -54,13 +62,17 @@ are deleted only after the complete desired snapshot is fetched and all desired
 Versions are created/updated. API write failures can leave partial updates; the
 next sync retries them.
 
-After a successful sync, a pinned default absent from its own Channel reports
-`DefaultVersionAvailable=False`; synchronization continues and the pin remains
-unchanged. Available pins report True, and fetch/apply failures report Unknown.
-Raising the minimum supported version can remove older memberships and make a pin unavailable.
+After a successful sync, a default with no matching release in its own Channel
+reports `DefaultVersionAvailable=False`; synchronization continues and the
+configured default remains unchanged. A major.minor default matches any release
+in that line, including prereleases. An exact default matches only that release.
+Matching defaults report True, and fetch/apply failures report Unknown. Raising
+the minimum can remove older memberships and make a default unavailable.
 Status includes the observed Channel generation; unchanged conditions retain their
 transition time. Status-write failures are logged and retried on the next sync.
 The condition stays private through Orlop's existing public-condition allowlist.
+It reports catalog membership and does not select the cluster's release or gate
+cluster creation.
 
 Cluster/NodePool APIs, request validation, and release resolution are unchanged.
 Integration's stable/nightly definitions and environment rollout belong in the

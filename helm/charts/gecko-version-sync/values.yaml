@@ -33,13 +33,16 @@ eligibilityInterval: 5m
 # Channels define catalog membership from minimumSupportedVersion. Cincinnati
 # probes <Channel name>-<major.minor>; release-controller discovers matching
 # <major>-<Channel name> and <major>.<minor>.0-0.<Channel name> streams.
-# The installation default stays pinned even when it is unavailable, and
+# The minimum and fleet settings are always major.minor. The installation default
+# is advertised metadata; clients still provide release.version explicitly.
+# Use major.minor for production defaults; stage and integration can pin an exact
+# release (including prereleases). Sync never changes the configured default.
 # fleetMinorVersion independently controls automatic fleet upgrades.
 # Example:
 # channels:
 #   stable:
 #     minimumSupportedVersion: "4.22"
-#     installDefaultVersion: "4.22.14"
+#     installDefaultVersion: "4.22"
 #     fleetMinorVersion: "4.23"
 channels: {}
 
