@@ -15,6 +15,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
+// Save provenance atomically with the pin, using the private metadata prefix so
+// public clients cannot overwrite it. Bind retries to this version and channel.
+const inheritedReleaseAnnotation = "private.orlop.gcp.managed.openshift.io/inherited-nodepool-release"
+
 // inheritVersion pins the parent control-plane release before image resolution.
 // Once persisted, the target does not follow later control-plane upgrades.
 func (r *Reconciler) inheritVersion(ctx context.Context, np *privatev1.NodePool, cluster *privatev1.Cluster) (reconcile.Result, error) {
@@ -29,6 +33,10 @@ func (r *Reconciler) inheritVersion(ctx context.Context, np *privatev1.NodePool,
 		return r.waitForRelease(ctx, np, metav1.ConditionUnknown, "WaitingForControlPlaneVersion", "Waiting for the parent control plane to resolve an exact release")
 	}
 	np.Spec.Release.Version = controlPlane
+	if np.Annotations == nil {
+		np.Annotations = map[string]string{}
+	}
+	np.Annotations[inheritedReleaseAnnotation] = controlPlane + "/" + np.Spec.Release.ChannelGroup
 	if err := r.client.Update(ctx, np); err != nil {
 		if apierrors.IsConflict(err) {
 			return reconcile.Result{RequeueAfter: time.Second}, nil
@@ -36,6 +44,11 @@ func (r *Reconciler) inheritVersion(ctx context.Context, np *privatev1.NodePool,
 		return reconcile.Result{}, fmt.Errorf("pin nodepool release: %w", err)
 	}
 	return reconcile.Result{RequeueAfter: time.Second}, nil
+}
+
+func inheritedInitialRelease(np *privatev1.NodePool) bool {
+	return np.Status.Version == "" &&
+		np.Annotations[inheritedReleaseAnnotation] == np.Spec.Release.Version+"/"+np.Spec.Release.ChannelGroup
 }
 
 func (r *Reconciler) waitForRelease(ctx context.Context, np *privatev1.NodePool, status metav1.ConditionStatus, reason, message string) (reconcile.Result, error) {

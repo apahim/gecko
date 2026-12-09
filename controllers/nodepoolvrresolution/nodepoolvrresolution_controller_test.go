@@ -329,6 +329,64 @@ func TestReconciler_OmittedVersionWaitsForParentResolution(t *testing.T) {
 	require.Equal(t, "5.0.4", np.Spec.Release.Version)
 }
 
+func TestReconciler_InheritedReleaseRecoversAfterCatalogPublication(t *testing.T) {
+	for _, missing := range []bool{true, false} {
+		t.Run(fmt.Sprintf("missing=%t", missing), func(t *testing.T) {
+			np := makeNP("cluster-1", "np-1", "")
+			np.Generation = 1
+			np.Spec.Release.ChannelGroup = "stable"
+			cluster := makeCluster("cluster-1")
+			cluster.Namespace, cluster.Spec.Release.Version = np.Namespace, "5.0.4"
+			release := catalogVersion("5.0.4", "inherited-image", "candidate")
+			objects := []client.Object{np, cluster}
+			if !missing {
+				objects = append(objects, release)
+			}
+			apiClient := fake.NewClientBuilder().WithScheme(setup.NewScheme()).WithStatusSubresource(np).
+				WithObjects(objects...).Build()
+			r := NewReconciler(newTestLogger(t), apiClient)
+			_, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+			require.NoError(t, err)
+			require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
+			require.Equal(t, "5.0.4", np.Spec.Release.Version)
+			generation := np.Generation
+			var resourceVersion string
+			for range 2 {
+				// Reconstruct the reconciler to exercise recovery across restarts.
+				r = NewReconciler(newTestLogger(t), apiClient)
+				result, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+				require.NoError(t, err)
+				require.Positive(t, result.RequeueAfter)
+				require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
+				require.Equal(t, "5.0.4", np.Spec.Release.Version)
+				require.Nil(t, np.Status.VersionResolution)
+				require.True(t, meta.IsStatusConditionFalse(np.Status.Conditions, "NodePoolVersionResolved"))
+				if resourceVersion != "" {
+					require.Equal(t, resourceVersion, np.ResourceVersion, "catalog retries must not churn status")
+				}
+				resourceVersion = np.ResourceVersion
+			}
+			// Advancing the parent must not replace the inherited target.
+			cluster.Spec.Release.Version = "5.0.5"
+			require.NoError(t, apiClient.Update(t.Context(), cluster))
+			require.NoError(t, apiClient.Create(t.Context(), catalogVersion("5.0.5", "newer-image", "stable")))
+			release.Spec.ChannelGroups = []string{"stable"}
+			if missing {
+				require.NoError(t, apiClient.Create(t.Context(), release))
+			} else {
+				require.NoError(t, apiClient.Update(t.Context(), release))
+			}
+			_, err = r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+			require.NoError(t, err)
+			require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
+			require.Equal(t, generation, np.Generation, "catalog recovery must not require a spec change")
+			require.Equal(t, "5.0.4", np.Spec.Release.Version)
+			require.Equal(t, "inherited-image", np.Status.VersionResolution.ReleaseImage)
+			require.True(t, meta.IsStatusConditionTrue(np.Status.Conditions, "NodePoolVersionResolved"))
+		})
+	}
+}
+
 func TestReconciler_VersionNotSet_StatusUpdateError(t *testing.T) {
 	np := makeNP("cluster-1", "np-1", "")
 
@@ -539,11 +597,22 @@ func TestReconciler_CatalogChangesPreservePinnedImage(t *testing.T) {
 }
 
 func TestReconciler_CatalogRejectionRequiresResubmission(t *testing.T) {
-	for _, missing := range []bool{true, false} {
-		t.Run(fmt.Sprintf("missing=%t", missing), func(t *testing.T) {
+	for _, tc := range []struct {
+		name, inheritedRelease string
+		missing                bool
+	}{
+		{name: "explicit missing release", missing: true},
+		{name: "explicit wrong channel"},
+		{name: "overridden inherited version", missing: true, inheritedRelease: "5.0.0-ec.5/dev-preview"},
+		{name: "overridden inherited channel", inheritedRelease: "5.0.0-ec.6/candidate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			np := makeNP("cluster-1", "np-1", "5.0.0-ec.6")
 			np.Generation = 1
+			if tc.inheritedRelease != "" {
+				np.Annotations = map[string]string{inheritedReleaseAnnotation: tc.inheritedRelease}
+			}
 			np.Spec.Release.ChannelGroup = "dev-preview"
 			cluster := makeCluster("cluster-1")
 			cluster.Namespace = np.Namespace
@@ -551,7 +620,7 @@ func TestReconciler_CatalogRejectionRequiresResubmission(t *testing.T) {
 			cluster.Status.VersionResolution = &privatev1.VersionResolutionResult{ReleaseVersion: "5.0.0-ec.6", ReleaseImage: "parent-image"}
 			release := catalogVersion("5.0.0-ec.6", "ci-image", "stable")
 			objects := []client.Object{np, cluster}
-			if !missing {
+			if !tc.missing {
 				objects = append(objects, release)
 			}
 			apiClient := fake.NewClientBuilder().WithScheme(setup.NewScheme()).WithStatusSubresource(np).WithObjects(objects...).Build()
@@ -566,7 +635,7 @@ func TestReconciler_CatalogRejectionRequiresResubmission(t *testing.T) {
 			require.Equal(t, int64(1), rejected.ObservedGeneration)
 
 			release.Spec.ChannelGroups = []string{"dev-preview"}
-			if missing {
+			if tc.missing {
 				require.NoError(t, apiClient.Create(ctx, release))
 			} else {
 				require.NoError(t, apiClient.Update(ctx, release))
