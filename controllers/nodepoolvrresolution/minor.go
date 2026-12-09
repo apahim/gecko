@@ -16,12 +16,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
-// normalizeMinor pins an initial release-line request before image resolution,
-// following Cluster creation. Once persisted, the concrete target cannot drift
-// just because the catalog or control plane advances.
-func (r *Reconciler) normalizeMinor(ctx context.Context, np *privatev1.NodePool, cluster *privatev1.Cluster) (reconcile.Result, error) {
+// normalizeInitialRelease inherits the control-plane version or resolves a
+// release-line request before image resolution. Once persisted, the concrete
+// target cannot drift just because the catalog or control plane advances.
+func (r *Reconciler) normalizeInitialRelease(ctx context.Context, np *privatev1.NodePool, cluster *privatev1.Cluster) (reconcile.Result, error) {
 	if np.Status.Version != "" {
-		return r.waitForMinor(ctx, np, metav1.ConditionFalse, "ExactVersionRequired", "NodePool upgrades require an exact release version")
+		return r.waitForRelease(ctx, np, metav1.ConditionFalse, "ExactVersionRequired", "NodePool upgrades require an exact release version")
 	}
 	controlPlane := cluster.Spec.Release.Version
 	if observed := cluster.Status.HostedClusterResult; observed != nil && observed.Version != "" {
@@ -29,7 +29,10 @@ func (r *Reconciler) normalizeMinor(ctx context.Context, np *privatev1.NodePool,
 	}
 	limit, err := utilversion.ParseSemantic(controlPlane)
 	if err != nil {
-		return r.waitForMinor(ctx, np, metav1.ConditionUnknown, "WaitingForControlPlaneVersion", "Waiting for the parent control plane to resolve an exact release")
+		return r.waitForRelease(ctx, np, metav1.ConditionUnknown, "WaitingForControlPlaneVersion", "Waiting for the parent control plane to resolve an exact release")
+	}
+	if np.Spec.Release.Version == "" {
+		return r.pinRelease(ctx, np, controlPlane)
 	}
 	var releases privatev1.VersionList
 	if err := r.client.List(ctx, &releases); err != nil {
@@ -51,9 +54,13 @@ func (r *Reconciler) normalizeMinor(ctx context.Context, np *privatev1.NodePool,
 		}
 	}
 	if selected == "" {
-		return r.waitForMinor(ctx, np, metav1.ConditionFalse, "NoEligibleRelease", "No release in the requested minor and channel is at or below the control-plane version")
+		return r.waitForRelease(ctx, np, metav1.ConditionFalse, "NoEligibleRelease", "No release in the requested minor and channel is at or below the control-plane version")
 	}
-	np.Spec.Release.Version = selected
+	return r.pinRelease(ctx, np, selected)
+}
+
+func (r *Reconciler) pinRelease(ctx context.Context, np *privatev1.NodePool, version string) (reconcile.Result, error) {
+	np.Spec.Release.Version = version
 	if err := r.client.Update(ctx, np); err != nil {
 		if apierrors.IsConflict(err) {
 			return reconcile.Result{RequeueAfter: time.Second}, nil
@@ -63,12 +70,12 @@ func (r *Reconciler) normalizeMinor(ctx context.Context, np *privatev1.NodePool,
 	return reconcile.Result{RequeueAfter: time.Second}, nil
 }
 
-func (r *Reconciler) waitForMinor(ctx context.Context, np *privatev1.NodePool, status metav1.ConditionStatus, reason, message string) (reconcile.Result, error) {
+func (r *Reconciler) waitForRelease(ctx context.Context, np *privatev1.NodePool, status metav1.ConditionStatus, reason, message string) (reconcile.Result, error) {
 	if meta.SetStatusCondition(&np.Status.Conditions, metav1.Condition{
 		Type: "NodePoolVersionResolved", Status: status, Reason: reason, Message: message, ObservedGeneration: np.Generation,
 	}) {
 		if err := r.client.Status().Update(ctx, np); err != nil && !apierrors.IsConflict(err) {
-			return reconcile.Result{}, fmt.Errorf("update nodepool resolution status: %w", err)
+			return reconcile.Result{}, fmt.Errorf("update nodepool status: %w", err)
 		}
 	}
 	return reconcile.Result{RequeueAfter: 30 * time.Second}, nil

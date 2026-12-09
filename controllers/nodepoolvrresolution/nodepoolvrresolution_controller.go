@@ -66,23 +66,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{}, fmt.Errorf("nodepool-vr: get cluster %s: %w", clusterID, err)
 	}
 
-	if np.Spec.Release.Version == "" {
-		r.log.Infof(ctx, "nodepool-vr: nodepool %s: release version not set, waiting for next event", nodepoolID)
-		if meta.SetStatusCondition(&np.Status.Conditions, metav1.Condition{
-			Type:               "NodePoolVersionResolved",
-			Status:             metav1.ConditionUnknown,
-			Reason:             "ReleaseVersionNotSet",
-			Message:            "Release version not set in spec",
-			ObservedGeneration: np.Generation,
-		}) {
-			if err := r.client.Status().Update(ctx, &np); err != nil && !apierrors.IsConflict(err) {
-				return reconcile.Result{}, fmt.Errorf("nodepool-vr: update nodepool status %s: %w", nodepoolID, err)
-			}
-		}
-		return reconcile.Result{}, nil
-	}
-	if privatev1.IsMinorRelease(np.Spec.Release.Version) {
-		return r.normalizeMinor(ctx, &np, &cluster)
+	if np.Spec.Release.Version == "" || privatev1.IsMinorRelease(np.Spec.Release.Version) {
+		return r.normalizeInitialRelease(ctx, &np, &cluster)
 	}
 	// Catalog rejection is terminal for this spec, including across restarts
 	// and unrelated status or Channel events. A new generation permits retry.

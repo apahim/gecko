@@ -258,12 +258,83 @@ func TestReconciler_VersionNotSet_SetsConditionAndReturns(t *testing.T) {
 	result, err := r.Reconcile(context.Background(), npReq("cluster-1", "np-1"))
 
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, result)
+	assert.Positive(t, result.RequeueAfter)
 	assert.True(t, store.statusWriter.called)
 
 	updated := store.statusWriter.captured.(*privatev1.NodePool)
 	require.Len(t, updated.Status.Conditions, 1)
-	assert.Equal(t, "ReleaseVersionNotSet", updated.Status.Conditions[0].Reason)
+	assert.Equal(t, "WaitingForControlPlaneVersion", updated.Status.Conditions[0].Reason)
+}
+
+func TestReconciler_OmittedVersionInheritsAndPinsControlPlane(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, observed, want string
+	}{
+		{name: "initial exact target", target: "5.0.4", want: "5.0.4"},
+		{name: "observed version during upgrade", target: "5.0.5", observed: "5.0.3", want: "5.0.3"},
+		{name: "observed version with unresolved target", target: "5.0", observed: "5.0.3", want: "5.0.3"},
+		{name: "exact prerelease target", target: "5.0.0-ec.9", want: "5.0.0-ec.9"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			np := makeNP("cluster-1", "np-1", "")
+			np.Spec.Release.ChannelGroup = "candidate"
+			cluster := makeCluster("cluster-1")
+			cluster.Namespace, cluster.Spec.Release.Version = np.Namespace, tc.target
+			if tc.observed != "" {
+				cluster.Status.HostedClusterResult = &privatev1.HostedClusterResult{Version: tc.observed}
+			}
+			apiClient := fake.NewClientBuilder().WithScheme(setup.NewScheme()).WithStatusSubresource(np).
+				WithObjects(np, cluster, catalogVersion(tc.want, "inherited-image", "candidate"), catalogVersion("5.0.10", "newest-image", "candidate")).Build()
+			r := NewReconciler(newTestLogger(t), apiClient)
+			_, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+			require.NoError(t, err)
+			require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
+			require.Equal(t, tc.want, np.Spec.Release.Version)
+			require.Nil(t, np.Status.VersionResolution)
+			cluster.Spec.Release.Version = "5.0.10"
+			cluster.Status.HostedClusterResult = nil
+			require.NoError(t, apiClient.Update(t.Context(), cluster))
+			for range 2 {
+				_, err = r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+				require.NoError(t, err)
+			}
+			require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
+			require.Equal(t, tc.want, np.Spec.Release.Version)
+			require.Equal(t, "inherited-image", np.Status.VersionResolution.ReleaseImage)
+		})
+	}
+}
+
+func TestReconciler_OmittedVersionWaitsForParentResolution(t *testing.T) {
+	np := makeNP("cluster-1", "np-1", "")
+	cluster := makeCluster("cluster-1")
+	cluster.Namespace, cluster.Spec.Release.Version = np.Namespace, "5.0"
+	apiClient := fake.NewClientBuilder().WithScheme(setup.NewScheme()).WithStatusSubresource(np).
+		WithObjects(np, cluster).Build()
+	r := NewReconciler(newTestLogger(t), apiClient)
+	var resourceVersion string
+	for range 2 {
+		result, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+		require.NoError(t, err)
+		require.Positive(t, result.RequeueAfter)
+		require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
+		require.Empty(t, np.Spec.Release.Version)
+		require.Nil(t, np.Status.VersionResolution)
+		require.False(t, privatev1.NodePoolReleaseApproved(np))
+		condition := meta.FindStatusCondition(np.Status.Conditions, "NodePoolVersionResolved")
+		require.NotNil(t, condition)
+		require.Equal(t, "WaitingForControlPlaneVersion", condition.Reason)
+		if resourceVersion != "" {
+			require.Equal(t, resourceVersion, np.ResourceVersion, "waiting must not churn status")
+		}
+		resourceVersion = np.ResourceVersion
+	}
+	cluster.Spec.Release.Version = "5.0.4"
+	require.NoError(t, apiClient.Update(t.Context(), cluster))
+	_, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+	require.NoError(t, err)
+	require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
+	require.Equal(t, "5.0.4", np.Spec.Release.Version)
 }
 
 func TestReconciler_VersionNotSet_StatusUpdateError(t *testing.T) {

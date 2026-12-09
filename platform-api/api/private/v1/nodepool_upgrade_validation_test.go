@@ -57,6 +57,7 @@ func TestNodePoolUpgradeUpdateRules(t *testing.T) {
 		{name: "pending cancellation", changeOld: func(p *NodePool) { p.Spec.Release.Version = "4.22.16"; p.Spec.Release.UpgradeStartTime = &now }, changeNew: func(p *NodePool) { p.Spec.Release.Version = "4.22.14"; p.Spec.Release.UpgradeStartTime = nil }},
 		{name: "invalid target", changeNew: func(p *NodePool) { p.Spec.Release.Version = "invalid" }, want: "semantic version"},
 		{name: "upgrade still requires an exact release", changeNew: func(p *NodePool) { p.Spec.Release.Version = "4.23" }, want: "semantic version"},
+		{name: "installed pool cannot clear its version", changeNew: func(p *NodePool) { p.Spec.Release.Version = "" }, want: "semantic version"},
 		{name: "invalid timestamp", changeNew: func(p *NodePool) {
 			p.Spec.Release.Version = "4.22.16"
 			p.Spec.Release.UpgradeStartTime = &metav1.Time{}
@@ -117,26 +118,30 @@ func TestNodePoolInitialInstallationUnchanged(t *testing.T) {
 	}
 }
 
-func TestNodePoolMinorWaitsForNormalization(t *testing.T) {
-	pool := upgradeValidationPool()
-	pool.Status = NodePoolStatus{}
-	pool.Spec.Release.Version = "4.22"
-	if err := pool.ValidateCreate(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if NodePoolReleaseApproved(pool) {
-		t.Fatal("an unresolved release line must not be dispatched")
-	}
-	pool.Status.Conditions = []metav1.Condition{
-		{Type: "NodePoolResourcesApplied", Status: metav1.ConditionUnknown, Reason: "WaitingForVersionResolution"},
-	}
-	normalized := pool.DeepCopy()
-	normalized.Spec.Release.Version = "4.22.14"
-	if err := normalized.ValidateUpdate(t.Context(), pool); err != nil {
-		t.Fatalf("initial normalization must be allowed while waiting for resolution: %v", err)
-	}
-	if !NodePoolReleaseApproved(normalized) {
-		t.Fatal("a concrete initial release needs no upgrade approval")
+func TestNodePoolInitialVersionWaitsForNormalization(t *testing.T) {
+	for _, version := range []string{"", "4.22"} {
+		t.Run(version, func(t *testing.T) {
+			pool := upgradeValidationPool()
+			pool.Status = NodePoolStatus{}
+			pool.Spec.Release.Version = version
+			if err := pool.ValidateCreate(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if NodePoolReleaseApproved(pool) {
+				t.Fatal("an unresolved release line must not be dispatched")
+			}
+			pool.Status.Conditions = []metav1.Condition{
+				{Type: "NodePoolResourcesApplied", Status: metav1.ConditionUnknown, Reason: "WaitingForVersionResolution"},
+			}
+			normalized := pool.DeepCopy()
+			normalized.Spec.Release.Version = "4.22.14"
+			if err := normalized.ValidateUpdate(t.Context(), pool); err != nil {
+				t.Fatalf("initial normalization must be allowed while waiting for resolution: %v", err)
+			}
+			if !NodePoolReleaseApproved(normalized) {
+				t.Fatal("a concrete initial release needs no upgrade approval")
+			}
+		})
 	}
 }
 
@@ -159,6 +164,7 @@ func TestNodePoolMinorCreateChecksCatalog(t *testing.T) {
 		{name: "unknown minor", version: "4.23", channel: "stable", wantCalls: 1, wantErr: true},
 		{name: "wrong channel", version: "4.22", channel: "fast", wantCalls: 1, wantErr: true},
 		{name: "exact creation is unchanged", version: "4.22.14", channel: "stable"},
+		{name: "omitted version waits for inheritance", channel: "stable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pool := upgradeValidationPool()
