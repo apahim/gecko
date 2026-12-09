@@ -135,14 +135,13 @@ func (c *Client) Apply(ctx context.Context, targetCluster, groupKey string, mani
 		return nil, err
 	}
 
-	start := time.Now()
-	batch := mc.specs.BulkWriter(ctx)
-
-	var writes []pendingWrite
-	// preErr is a failure before a write was enqueued. The loop stops at it, but
-	// documents already enqueued are still flushed and counted by settle below.
-	var preErr error
-
+	// Validate and build every document before any write is enqueued, so an
+	// input error cannot publish a partial batch.
+	type applyDocs struct {
+		applyID, readID     string
+		applyData, readData map[string]any
+	}
+	docs := make([]applyDocs, 0, len(manifests))
 	for _, raw := range manifests {
 		if len(raw) == 0 {
 			continue
@@ -150,31 +149,38 @@ func (c *Client) Apply(ctx context.Context, targetCluster, groupKey string, mani
 
 		ref, unknownKind, err := parseManifest(raw)
 		if err != nil {
-			preErr = fmt.Errorf("firestore transport: Apply %s/%s: %w", targetCluster, groupKey, err)
-			break
+			return nil, fmt.Errorf("firestore transport: Apply %s/%s: %w", targetCluster, groupKey, err)
 		}
 		if unknownKind {
 			c.log.Infof(ctx, "firestore transport: Apply %s/%s: unknown Kind for resource %s/%s — using fallback pluralization, add it to kindToResource if incorrect", targetCluster, groupKey, ref.Namespace, ref.Name)
 		}
 
-		// Write ApplyDesire
 		applyID, applyData, err := buildApplyDesireDoc(groupKey, targetCluster, ref, raw)
 		if err != nil {
-			preErr = fmt.Errorf("firestore transport: Apply %s/%s build apply desire: %w", targetCluster, groupKey, err)
-			break
+			return nil, fmt.Errorf("firestore transport: Apply %s/%s build apply desire: %w", targetCluster, groupKey, err)
 		}
-		applyRef := mc.specs.Collection(collectionApplyDesires).Doc(applyID)
-		job, err := batch.Set(applyRef, applyData)
+		readID, readData := buildReadDesireDoc(groupKey, targetCluster, ref)
+		docs = append(docs, applyDocs{applyID: applyID, applyData: applyData, readID: readID, readData: readData})
+	}
+
+	start := time.Now()
+	batch := mc.specs.BulkWriter(ctx)
+
+	var writes []pendingWrite
+	// preErr is a failure enqueueing a write (the bulk writer rejected the
+	// document). Documents already enqueued are still flushed and counted by
+	// settle below.
+	var preErr error
+
+	for _, d := range docs {
+		job, err := batch.Set(mc.specs.Collection(collectionApplyDesires).Doc(d.applyID), d.applyData)
 		if err != nil {
 			preErr = fmt.Errorf("firestore transport: Apply %s/%s set apply desire: %w", targetCluster, groupKey, err)
 			break
 		}
 		writes = append(writes, pendingWrite{kind: kindApply, wait: jobWait(job)})
 
-		// Write ReadDesire
-		readID, readData := buildReadDesireDoc(groupKey, targetCluster, ref)
-		readRef := mc.specs.Collection(collectionReadDesires).Doc(readID)
-		job, err = batch.Set(readRef, readData)
+		job, err = batch.Set(mc.specs.Collection(collectionReadDesires).Doc(d.readID), d.readData)
 		if err != nil {
 			preErr = fmt.Errorf("firestore transport: Apply %s/%s set read desire: %w", targetCluster, groupKey, err)
 			break

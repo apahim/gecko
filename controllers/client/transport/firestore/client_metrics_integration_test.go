@@ -288,7 +288,7 @@ func TestIntegration_DesireMetrics_PreWriteFailureRecordsNothing(t *testing.T) {
 	assert.Equal(t, uint64(0), desireWriteObservations(t, reg, fstransport.ControllerHC))
 }
 
-func TestIntegration_DesireMetrics_MidLoopPreWriteFailureTalliesEnqueued(t *testing.T) {
+func TestIntegration_DesireMetrics_MalformedLaterManifestWritesNothing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -297,6 +297,9 @@ func TestIntegration_DesireMetrics_MidLoopPreWriteFailureTalliesEnqueued(t *test
 	groupKey, err := transport.ClusterGroupKey("test-ns", "metrics-midloop")
 	require.NoError(t, err)
 
+	// The first manifest is valid, the second is malformed. The whole batch is
+	// validated before any write is enqueued, so an input error cannot publish
+	// a partial batch.
 	_, err = c.Apply(ctx, project, groupKey, [][]byte{
 		hcManifest(t, testClusterID, "metrics-midloop"),
 		unnamedConfigMap(t),
@@ -304,20 +307,16 @@ func TestIntegration_DesireMetrics_MidLoopPreWriteFailureTalliesEnqueued(t *test
 	require.ErrorContains(t, err, "firestore transport: Apply")
 	require.ErrorContains(t, err, "parse manifest: missing metadata.name")
 
-	want := zeroDesireWrites()
-	want["apply/success"] = 1
-	want["read/success"] = 1
-	assert.Equal(t, want, desireWrites(t, reg, fstransport.ControllerHC))
-	assert.Equal(t, uint64(1), desireWriteObservations(t, reg, fstransport.ControllerHC))
+	assert.Equal(t, zeroDesireWrites(), desireWrites(t, reg, fstransport.ControllerHC))
+	assert.Equal(t, uint64(0), desireWriteObservations(t, reg, fstransport.ControllerHC))
 
-	// No sleep: settle flushed the enqueued jobs before Apply returned.
 	specsClient, err := firestore.NewClientWithDatabase(ctx, project, "specs", emulatorOpts(t)...)
 	require.NoError(t, err)
 	closeFirestoreClient(t, specsClient)
 	for _, collection := range []string{"applydesires", "readdesires"} {
 		snaps, err := specsClient.Collection(collection).Where("spec.groupKey", "==", groupKey).Documents(ctx).GetAll()
 		require.NoError(t, err)
-		assert.Len(t, snaps, 1, "%s document flushed before Apply returned", collection)
+		assert.Empty(t, snaps, "%s: no document may be written when a later manifest is invalid", collection)
 	}
 }
 
