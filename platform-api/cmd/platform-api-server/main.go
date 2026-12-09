@@ -232,6 +232,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to create Cluster release validator: %v", err)
 	}
+	infraIDValidator, err := newClusterInfraIDValidator(storageFactory, privateScheme)
+	if err != nil {
+		log.Fatalf("Failed to create Cluster infra ID validator: %v", err)
+	}
 	templateLookup, err := newWIFConfigTemplateLookup(storageFactory, privateScheme)
 	if err != nil {
 		log.Fatalf("Failed to create IAM catalog validator: %v", err)
@@ -239,6 +243,7 @@ func main() {
 	releaseValidator.featureFlags = featureFlagEvaluator
 	privatev1.SetValidatorDeps(privatev1.ValidatorDeps{
 		ValidateClusterCreateRelease: releaseValidator.ValidateCreate,
+		ValidateClusterInfraID:       infraIDValidator.Validate,
 		RoleExists:                   stores.RoleExists,
 		PlatformRoleExists:           stores.PlatformRoleExists,
 		ValidateNodePoolUpgrade:      upgradeValidator.Validate,
