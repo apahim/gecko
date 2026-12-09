@@ -87,6 +87,7 @@ var podMonitoringCharts = []podMonitoringChart{
 		},
 	},
 	{name: "gecko-gar-access"},
+	{name: "gecko-slug"},
 }
 
 // podMonitoring is the strict shape of a controller PodMonitoring. Decoding
@@ -521,7 +522,7 @@ func TestNodePoolUpgradeNetworkPolicySource(t *testing.T) {
 // TestPodMonitoringChartCoverage runs without Helm so CI fails when a new gecko
 // chart ships without a PodMonitoring (D-03): the table, the gecko-* chart
 // directories and the Phase 3 controller chart list plus gecko-replication must
-// be the same set of ten, with no duplicate table entries.
+// be the same set of eleven, with no duplicate table entries.
 func TestPodMonitoringChartCoverage(t *testing.T) {
 	seen := map[string]bool{}
 	var tableNames []string
@@ -542,13 +543,13 @@ func TestPodMonitoringChartCoverage(t *testing.T) {
 	// Deployment is values-gated, so it is added back here.
 	expected := append(append([]string{}, controllerCharts...), "gecko-replication")
 
-	assert.Len(t, tableNames, 10)
+	assert.Len(t, tableNames, 11)
 	assert.ElementsMatch(t, dirNames, tableNames, "every gecko-* chart directory needs a PodMonitoring table entry")
 	assert.ElementsMatch(t, expected, tableNames)
 }
 
 // TestPodMonitoringUnique guards the shared gecko-system namespace: with
-// collection on, every chart renders exactly one PodMonitoring, the ten names
+// collection on, every chart renders exactly one PodMonitoring, the eleven names
 // are distinct, and each equals its own chart's Deployment name.
 func TestPodMonitoringUnique(t *testing.T) {
 	names := map[string]string{}

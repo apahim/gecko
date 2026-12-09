@@ -38,6 +38,7 @@ var controllerCharts = []string{
 	"gecko-gar-access",
 	"gecko-placement",
 	"gecko-version-resolution",
+	"gecko-slug",
 }
 
 // serviceKindLine matches a top-level `kind: Service` line exactly, so
