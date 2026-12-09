@@ -39,11 +39,33 @@ const controllerKeepFilterRegex = `^(?:(gecko_|replication_|controller_runtime_|
 // podmonitoring.yaml (D-02): nothing renders unless a region overlay opts in.
 const podMonitoringGate = `{{- if .Values.podMonitoring.enabled }}`
 
+// replicationEnabledSets are the values gecko-replication needs for its gated
+// Deployment to render: they satisfy validateValues (renderChart already sets
+// image.tag), so the app is enabled and the PodMonitoring gate can be tested
+// against a real Deployment.
+var replicationEnabledSets = []string{
+	"enabled=true",
+	"region=us-east1",
+	"leaderRegion=us-east1",
+	"leaderGeneration=1",
+	"pubsub.topicProjectId=tp",
+	"pubsub.subscriptionProjectId=sp",
+	"pubsub.dataSubscription=ds",
+	"pubsub.controlSubscription=cs",
+	"identity.projectId=ip",
+	"identity.accountId=replication-sa",
+}
+
 // podMonitoringChart is one chart under the PodMonitoring contract. sets are
-// extra key=value values the chart needs for its Deployment to render.
+// extra key=value values the chart needs for its Deployment to render. gate is
+// the exact required first line of the chart's podmonitoring.yaml; empty means
+// podMonitoringGate. literalSelector is non-nil for a chart whose Deployment
+// hardcodes its selector lines instead of including <chart>.selectorLabels.
 type podMonitoringChart struct {
-	name string
-	sets []string
+	name            string
+	sets            []string
+	gate            string
+	literalSelector []string
 }
 
 var podMonitoringCharts = []podMonitoringChart{
@@ -55,6 +77,15 @@ var podMonitoringCharts = []podMonitoringChart{
 	{name: "gecko-nodepool-upgrade"},
 	{name: "gecko-placement"},
 	{name: "gecko-version-resolution"},
+	{
+		name: "gecko-replication",
+		sets: replicationEnabledSets,
+		gate: "{{- if and .Values.enabled .Values.podMonitoring.enabled }}",
+		literalSelector: []string{
+			"app.kubernetes.io/name: gecko-replication",
+			"app.kubernetes.io/instance: {{ .Release.Name }}",
+		},
+	},
 }
 
 // podMonitoring is the strict shape of a controller PodMonitoring. Decoding
@@ -174,9 +205,14 @@ func TestPodMonitoringTemplateSource(t *testing.T) {
 			require.NoError(t, err)
 			pm, dep := string(pmBytes), string(depBytes)
 
-			// (a) gate: nothing renders outside the values gate (D-02).
-			assert.True(t, strings.HasPrefix(pm, podMonitoringGate+"\n"),
-				"podmonitoring.yaml must start with the gate line")
+			// (a) gate: nothing renders outside the values gate (D-02). A chart
+			// whose Deployment is itself gated names its own dual gate (D-17).
+			gate := podMonitoringGate
+			if c.gate != "" {
+				gate = c.gate
+			}
+			assert.True(t, strings.HasPrefix(pm, gate+"\n"),
+				"podmonitoring.yaml must start with the gate line %s", gate)
 			assert.True(t, strings.HasSuffix(strings.TrimSpace(pm), "{{- end }}"),
 				"podmonitoring.yaml must end with the gate's end")
 
@@ -191,7 +227,42 @@ func TestPodMonitoringTemplateSource(t *testing.T) {
 			// (c) selector comes from the same helper of the same chart.
 			selector := selectorHelperPattern(chart)
 			assert.True(t, selector.MatchString(pm), "PodMonitoring matchLabels must use %s.selectorLabels", chart)
-			assert.True(t, selector.MatchString(dep), "Deployment matchLabels must use %s.selectorLabels", chart)
+			if c.literalSelector == nil {
+				assert.True(t, selector.MatchString(dep), "Deployment matchLabels must use %s.selectorLabels", chart)
+			} else {
+				// CI-run drift check between two textually separate selector
+				// definitions (D-17): the Deployment keeps a literal selector
+				// because spec.selector is immutable, and the PodMonitoring
+				// helper must render exactly those lines. The render-based
+				// drift test needs HELM_BIN, which CI never sets.
+				quoted := make([]string, len(c.literalSelector))
+				for i, l := range c.literalSelector {
+					quoted[i] = regexp.QuoteMeta(l)
+				}
+				literal := regexp.MustCompile(`matchLabels:[ \t]*\n[ \t]*` + strings.Join(quoted, `[ \t]*\n[ \t]*`) + `[ \t]*\n`)
+				assert.True(t, literal.MatchString(dep),
+					"Deployment matchLabels must list exactly %v directly under matchLabels:", c.literalSelector)
+
+				helpersBytes, err := os.ReadFile(chartTemplatePath(chart, "_helpers.tpl"))
+				require.NoError(t, err)
+				var helperBody []string
+				inDefine := false
+				for _, raw := range strings.Split(string(helpersBytes), "\n") {
+					line := strings.TrimSpace(raw)
+					if !inDefine {
+						inDefine = strings.Contains(line, `define "`+chart+`.selectorLabels"`)
+						continue
+					}
+					if strings.HasPrefix(line, "{{- end") {
+						break
+					}
+					if line != "" {
+						helperBody = append(helperBody, line)
+					}
+				}
+				assert.Equal(t, c.literalSelector, helperBody,
+					"%s.selectorLabels must render the Deployment's literal selector", chart)
+			}
 
 			// (d) endpoint shape over non-comment lines (D-01, D-04, D-06).
 			var portLines []string
@@ -241,6 +312,14 @@ func TestPodMonitoringAbsentByDefault(t *testing.T) {
 			assert.Empty(t, docsOfKind(out, "PodMonitoring"))
 		})
 	}
+
+	// D-17: a gated app with collection on must not leave an orphan scrape
+	// target when the app itself is disabled.
+	t.Run("gecko-replication-app-disabled", func(t *testing.T) {
+		out := renderChart(t, "gecko-replication", false, "podMonitoring.enabled=true")
+		assert.Empty(t, docsOfKind(out, "PodMonitoring"))
+		assert.Empty(t, docsOfKind(out, "Deployment"))
+	})
 }
 
 func TestPodMonitoringContract(t *testing.T) {
