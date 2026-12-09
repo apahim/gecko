@@ -12,7 +12,16 @@ spec:
   policyTypes:
     - Ingress
     - Egress
+  {{- if .Values.podMonitoring.enabled }}
+  # Admits the GMP collector's scrape of the controller-runtime metrics
+  # endpoint (container port metrics). Every other ingress stays denied.
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+  {{- else }}
   ingress: []
+  {{- end }}
   egress:
     - ports:
         - protocol: UDP
