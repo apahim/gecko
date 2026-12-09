@@ -46,6 +46,7 @@ spec:
             - --log-format={{ .Values.logFormat }}
             - --workers={{ .Values.workers }}
             - --iam-dispatch-enforcement={{ .Values.iamDispatchEnforcement }}
+            - --gar-quay-repository={{ .Values.garQuayRepository }}
           ports:
             - name: metrics
               containerPort: 8080

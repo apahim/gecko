@@ -7,6 +7,7 @@ import (
 
 	fstransport "github.com/openshift-online/gecko/controllers/client/transport/firestore"
 	nodepool "github.com/openshift-online/gecko/controllers/nodepool"
+	"github.com/openshift-online/gecko/controllers/nodepool/manifest"
 	"github.com/openshift-online/gecko/controllers/util/fleetmetrics"
 	"github.com/openshift-online/gecko/controllers/util/setup"
 	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
@@ -18,10 +19,14 @@ import (
 // NewCommand returns the nodepool subcommand.
 func NewCommand(rf *setup.RootFlags) *cobra.Command {
 	var iamEnforcement bool
+	var garQuayRepository string
 	cmd := &cobra.Command{
 		Use:   "nodepool",
 		Short: "Run the nodepool controller",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := manifest.ValidateGARQuayRepository(garQuayRepository); err != nil {
+				return fmt.Errorf("--gar-quay-repository: %w", err)
+			}
 			ctx := cmd.Context()
 
 			log, err := rf.NewLogger("nodepool-controller")
@@ -44,7 +49,8 @@ func NewCommand(rf *setup.RootFlags) *cobra.Command {
 
 			rec := nodepool.New(t, log, mgr.GetClient()).
 				WithIAMDispatchEnforcement(iamEnforcement).
-				WithCatalogReader(mgr.GetAPIReader())
+				WithCatalogReader(mgr.GetAPIReader()).
+				WithGARQuayRepository(garQuayRepository)
 
 			if err := ctrl.NewControllerManagedBy(mgr).
 				For(&privatev1.NodePool{}).
@@ -58,6 +64,7 @@ func NewCommand(rf *setup.RootFlags) *cobra.Command {
 	}
 
 	cmd.Flags().BoolVar(&iamEnforcement, "iam-dispatch-enforcement", false, "Gate new installation and upgrade dispatch on the IAM dispatch predicate (staged activation; receipts and requirements views are maintained even while disabled)")
+	cmd.Flags().StringVar(&garQuayRepository, "gar-quay-repository", "", "Required GAR repository resource name for worker Quay mirrors: projects/PROJECT/locations/LOCATION/repositories/REPOSITORY")
 
 	return cmd
 }

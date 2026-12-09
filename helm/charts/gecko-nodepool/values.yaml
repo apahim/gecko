@@ -19,6 +19,10 @@ workers: 10
 # staged rollout can validate them before enforcement is activated.
 iamDispatchEnforcement: false
 
+# Required GAR repository resource name for worker Quay mirrors:
+# projects/PROJECT/locations/LOCATION/repositories/REPO
+garQuayRepository: ""
+
 serviceAccount:
   create: true
   annotations: {}

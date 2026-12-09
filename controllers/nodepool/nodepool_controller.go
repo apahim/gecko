@@ -43,6 +43,8 @@ type Reconciler struct {
 	// evaluated from a stale informer cache at a dispatch boundary; it falls
 	// back to the cached client when not configured.
 	iamCatalogReader client.Reader
+
+	garQuayRepository string
 }
 
 // New creates a new nodepool Reconciler.
@@ -65,6 +67,12 @@ func (r *Reconciler) WithIAMDispatchEnforcement(enabled bool) *Reconciler {
 // change is always evaluated fresh at the dispatch boundary.
 func (r *Reconciler) WithCatalogReader(reader client.Reader) *Reconciler {
 	r.iamCatalogReader = reader
+	return r
+}
+
+// WithGARQuayRepository sets the environment's GAR destination for worker pulls.
+func (r *Reconciler) WithGARQuayRepository(repository string) *Reconciler {
+	r.garQuayRepository = repository
 	return r
 }
 
@@ -185,6 +193,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		DiskSizeGB:         diskSizeGB,
 		DiskType:           diskType,
 		ReleaseImage:       np.Status.VersionResolution.ReleaseImage,
+
+		GARQuayRepository: r.garQuayRepository,
 	})
 	if err != nil {
 		return reconcile.Result{}, r.preparationFailure(ctx, &np, err)

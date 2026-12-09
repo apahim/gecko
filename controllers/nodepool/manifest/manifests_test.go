@@ -3,12 +3,15 @@ package manifest
 import (
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	corev1 "k8s.io/api/core/v1"
 )
+
+const testGARQuayRepository = "projects/test-region-project/locations/us-central1/repositories/test-quay"
 
 func TestBuild_HappyPath(t *testing.T) {
 	input := Input{
@@ -25,6 +28,7 @@ func TestBuild_HappyPath(t *testing.T) {
 		DiskSizeGB:         200,
 		DiskType:           "pd-standard",
 		ReleaseImage:       "quay.io/openshift-release-dev/ocp-release:4.16.0-x86_64",
+		GARQuayRepository:  testGARQuayRepository,
 	}
 
 	manifests, err := Build(input)
@@ -81,6 +85,7 @@ func TestBuild_ZoneFallback(t *testing.T) {
 		GCPRegion:          "us-west1",
 		Zone:               "", // should fall back
 		ReleaseImage:       "quay.io/openshift-release-dev/ocp-release:4.16.0-x86_64",
+		GARQuayRepository:  testGARQuayRepository,
 	}
 
 	manifests, err := Build(input)
@@ -104,6 +109,7 @@ func TestBuild_DiskDefaults(t *testing.T) {
 		ClusterName:        "cl",
 		GCPRegion:          "us-east1",
 		ReleaseImage:       "quay.io/openshift-release-dev/ocp-release:4.16.0-x86_64",
+		GARQuayRepository:  testGARQuayRepository,
 		// DiskSizeGB, DiskType, MachineType intentionally zero/empty
 	}
 
@@ -123,7 +129,7 @@ func TestBuild_DiskDefaults(t *testing.T) {
 	require.Equal(t, "pd-ssd", bootDisk["diskType"])
 }
 
-func TestBuild_CredentialHelperOnly(t *testing.T) {
+func TestBuild_WorkerGARConfig(t *testing.T) {
 	input := Input{
 		NodePoolID:         "np-count",
 		NodePoolName:       "np-count",
@@ -132,6 +138,7 @@ func TestBuild_CredentialHelperOnly(t *testing.T) {
 		ClusterName:        "cl",
 		GCPRegion:          "us-central1",
 		ReleaseImage:       "quay.io/openshift-release-dev/ocp-release:4.16.0-x86_64",
+		GARQuayRepository:  testGARQuayRepository,
 	}
 
 	manifests, err := Build(input)
@@ -152,15 +159,48 @@ func TestBuild_CredentialHelperOnly(t *testing.T) {
 	var machineConfig map[string]any
 	require.NoError(t, json.Unmarshal([]byte(configMap.Data["config"]), &machineConfig))
 	require.Equal(t, "MachineConfig", machineConfig["kind"])
-	require.Equal(t, map[string]any{
-		"ignition": map[string]any{"version": "3.2.0"},
-		"storage": map[string]any{"files": []any{map[string]any{
-			"path":      "/usr/local/bin/docker-credential-gcp",
-			"mode":      float64(0o755),
-			"overwrite": true,
-			"user":      map[string]any{"name": "root"},
-			"group":     map[string]any{"name": "root"},
-			"contents":  map[string]any{"source": "data:;base64," + base64.StdEncoding.EncodeToString(credentialHelper)},
-		}}},
-	}, machineConfig["spec"].(map[string]any)["config"])
+	config := machineConfig["spec"].(map[string]any)["config"].(map[string]any)
+	require.Equal(t, map[string]any{"version": "3.2.0"}, config["ignition"])
+	files := config["storage"].(map[string]any)["files"].([]any)
+	require.Len(t, files, 5)
+	require.Contains(t, files, map[string]any{
+		"path":      "/usr/local/bin/docker-credential-gcp",
+		"mode":      float64(0o755),
+		"overwrite": true,
+		"user":      map[string]any{"name": "root"},
+		"group":     map[string]any{"name": "root"},
+		"contents":  map[string]any{"source": "data:;base64," + base64.StdEncoding.EncodeToString(credentialHelper)},
+	})
+	mirror := files[1].(map[string]any)
+	require.Equal(t, "/etc/containers/registries.conf.d/95-gar-quay.conf", mirror["path"])
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(mirror["contents"].(map[string]any)["source"].(string), "data:;base64,"))
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `credential-helpers = ["containers-auth.json", "gar-quay"]`)
+	require.Contains(t, string(raw), "blocked = true")
+	require.Contains(t, string(raw), `location = "us-central1-docker.pkg.dev/test-region-project/test-quay/openshift-release-dev"`)
+
+	wrapper, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(files[2].(map[string]any)["contents"].(map[string]any)["source"].(string), "data:;base64,"))
+	require.NoError(t, err)
+	require.Contains(t, string(wrapper), `if [ "$registry" != "us-central1-docker.pkg.dev" ]; then`)
+}
+
+func TestBuild_InvalidGARRepository(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		repository string
+		want       string
+	}{
+		{name: "missing", want: "GAR repository must be set"},
+		{
+			name:       "registry URL",
+			repository: "us-central1-docker.pkg.dev/test-region-project/test-quay",
+			want:       "GAR repository must be projects/PROJECT/locations/LOCATION/repositories/REPOSITORY",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manifests, err := Build(Input{GARQuayRepository: tc.repository})
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, manifests)
+		})
+	}
 }

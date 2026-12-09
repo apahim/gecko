@@ -33,6 +33,8 @@ type Input struct {
 	DiskSizeGB         int64  // default: 100
 	DiskType           string // default: "pd-ssd"
 	ReleaseImage       string
+
+	GARQuayRepository string // required full GAR repository resource name for worker Quay mirrors
 }
 
 // Build constructs raw JSON for the NodePool and its worker configuration.
@@ -65,7 +67,7 @@ func Build(input Input) ([][]byte, error) {
 
 	genStr := strconv.FormatInt(input.NodePoolGeneration, 10)
 	namespace := fmt.Sprintf("clusters-%s", input.ClusterID)
-	helperConfig, err := credentialHelperConfig(namespace, input.NodePoolName)
+	helperConfig, err := credentialHelperConfig(namespace, input.NodePoolName, input.GARQuayRepository)
 	if err != nil {
 		return nil, fmt.Errorf("nodepool manifest: %w", err)
 	}

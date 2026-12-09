@@ -47,7 +47,8 @@ var serviceKindLine = regexp.MustCompile(`(?m)^kind:\s*Service\s*$`)
 
 // renderChart runs `helm template` for the named controller chart with the
 // shared minimal values that satisfy every chart's required values (including
-// gecko-placement's validateValues and gecko-gar-access's repository). Callers
+// gecko-placement's validateValues and the GAR repositories for
+// gecko-gar-access and gecko-nodepool). Callers
 // pass extra key=value overrides in sets; they are appended after the shared
 // base values so they win.
 func renderChart(t *testing.T, chart string, showOnly bool, sets ...string) []byte {
@@ -61,6 +62,7 @@ func renderChart(t *testing.T, chart string, showOnly bool, sets ...string) []by
 		filepath.Join("..", "..", "..", "helm", "charts", chart),
 		"--set", "image.tag=test",
 		"--set-string", "garAccess.repository=projects/p/locations/l/repositories/r",
+		"--set-string", "garQuayRepository=projects/p/locations/l/repositories/r",
 		"--set", "secretManagerProject=p",
 		"--set", "hcDnsDomains=example.com",
 	}
