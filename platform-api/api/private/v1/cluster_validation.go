@@ -57,7 +57,10 @@ func (c *Cluster) ValidateCreate(ctx context.Context) error {
 	if err := c.validateIAM(ctx, nil); err != nil {
 		return err
 	}
-	return c.validateMaintenanceConfig(true)
+	if err := c.validateMaintenanceConfig(true); err != nil {
+		return err
+	}
+	return c.validateInfraIDUniqueness(ctx, nil)
 }
 
 // validateCreateRelease applies the server-controlled create policy. Standalone
@@ -102,6 +105,9 @@ func (c *Cluster) ValidateUpdate(ctx context.Context, oldObj runtime.Object) err
 	if err := c.validateSlug(oldCluster); err != nil {
 		return err
 	}
+	if err := c.validateInfraIDUniqueness(ctx, oldCluster); err != nil {
+		return err
+	}
 	if err := c.validateIAM(ctx, oldCluster); err != nil {
 		return err
 	}
@@ -129,6 +135,16 @@ func (c *Cluster) ValidateUpdate(ctx context.Context, oldObj runtime.Object) err
 		return err
 	}
 	return c.validateMaintenanceConfig(enforceSchedulingLimits)
+}
+
+func (c *Cluster) validateInfraIDUniqueness(ctx context.Context, old *Cluster) error {
+	if c.Spec.InfraID == "" || (old != nil && old.Spec.InfraID == c.Spec.InfraID) {
+		return nil
+	}
+	if validate := getValidatorDeps().ValidateClusterInfraID; validate != nil {
+		return validate(ctx, c.Spec.InfraID)
+	}
+	return nil
 }
 
 // validateIngressEmail verifies that a configured ingress service account

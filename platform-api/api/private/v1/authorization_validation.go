@@ -92,6 +92,7 @@ type ValidatorDeps struct {
 	// ValidateClusterCreateRelease adds the deployment's creation policy to the
 	// catalog check. Updates keep using ValidateClusterRelease.
 	ValidateClusterCreateRelease func(context.Context, string, string) error
+	ValidateClusterInfraID       func(context.Context, string) error
 	WIFConfigTemplate            func(context.Context, string) (*WIFConfigTemplate, error)
 	AllowIAMApplicationWrites    bool
 }
