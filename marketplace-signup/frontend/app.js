@@ -94,14 +94,13 @@
     resultExampleEl.hidden = !example;
     resultExampleCodeEl.textContent = example;
     resultLinksEl.replaceChildren(
-      ...links.map(({ text, href }, i) => {
+      ...links.flatMap(({ text, href }, i) => {
         const a = document.createElement("a");
         a.textContent = text;
         a.href = href;
         a.target = "_blank";
         a.rel = "noopener noreferrer";
-        if (i > 0) resultLinksEl.append(document.createTextNode(" · "));
-        return a;
+        return i > 0 ? [document.createTextNode(" · "), a] : [a];
       })
     );
     resultNextLabelEl.hidden = steps.length === 0 && !example;
@@ -117,13 +116,14 @@
       steps: [
         "You can close this window — no further action is needed here.",
         `You are now the service-admin of the ${namespace} namespace, so you can grant access to other people.`,
-        "Use the gcp-hcp-ctl CLI for that. The command below is an example: pick any binding name and the user's email. cluster-admin is the broadest platform role, so grant it deliberately.",
+        "Use the osd CLI for that (download it once from the latest release). The command below is an example: pick any binding name and the user's email. cluster-admin is the broadest platform role, so grant it deliberately.",
         "Keep the project ID handy: it identifies the namespace in every command.",
       ],
-      example: `gcphcpctl --project ${namespace} rolebinding create alice-cluster-admin \
+      example: `osd --project ${namespace} rolebinding create alice-cluster-admin \
   --subject alice@redhat.com --platform-role cluster-admin`,
       links: [
-        { text: "gcp-hcp-ctl on GitHub", href: "https://github.com/openshift-online/gcp-hcp-ctl" },
+        { text: "Download osd", href: "https://github.com/openshift-online/gcp-hcp-ctl/releases/latest" },
+        { text: "osd on GitHub", href: "https://github.com/openshift-online/gcp-hcp-ctl" },
         { text: "access-management commands", href: "https://github.com/openshift-online/gcp-hcp-ctl#access-management" },
       ],
     });
