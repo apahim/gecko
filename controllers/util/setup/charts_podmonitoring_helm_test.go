@@ -47,6 +47,8 @@ var podMonitoringCharts = []podMonitoringChart{
 	{name: "gecko-hc"},
 	{name: "gecko-nodepool"},
 	{name: "gecko-version-sync"},
+	{name: "gecko-control-plane-upgrade"},
+	{name: "gecko-nodepool-vr-resolution"},
 }
 
 // podMonitoring is the strict shape of a controller PodMonitoring. Decoding
