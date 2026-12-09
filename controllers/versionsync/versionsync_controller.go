@@ -2,6 +2,7 @@ package versionsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -139,13 +140,26 @@ func (c *Controller) sync(ctx context.Context, log logger.Logger) {
 		return
 	}
 	if err := c.apply(ctx, log, desired); err != nil {
+		if errors.Is(err, errIncompleteSync) {
+			// The desired snapshot was applied; only stale-Version aging was
+			// skipped. Count the failure and leave the success timestamp
+			// alone so a persistent template-read failure cannot look fresh.
+			log.Errorf(ctx, "sync incomplete: %v", err)
+			c.recordFailure(ctx, opApply, err)
+			c.reportDefaults(ctx, log, channels, desired, "")
+			c.refreshEligibility(ctx, log)
+			return
+		}
 		log.Errorf(ctx, "apply failed: %v", err)
 		c.recordFailure(ctx, opApply, err)
 		c.reportDefaults(ctx, log, channels, nil, "ApplyFailed")
 		return
 	}
 	c.reportDefaults(ctx, log, channels, desired, "")
-	c.metrics.recordSuccess()
+	// A sync cancelled while reporting defaults did not complete.
+	if ctx.Err() == nil {
+		c.metrics.recordSuccess()
+	}
 	// Refresh availability immediately so post-apply generation bumps get a
 	// current observedGeneration instead of waiting for the fast loop.
 	c.refreshEligibility(ctx, log)
@@ -390,6 +404,11 @@ func nextSpec(
 	return next, nil
 }
 
+// errIncompleteSync reports that apply finished the desired snapshot but could
+// not complete stale-Version aging because template reads failed. The sync is
+// counted as a failure and must not advance the success timestamp.
+var errIncompleteSync = errors.New("incomplete catalog sync")
+
 func (c *Controller) apply(
 	ctx context.Context,
 	log logger.Logger,
@@ -470,7 +489,7 @@ func (c *Controller) apply(
 	// retained until template reads recover.
 	if templateErr != nil {
 		log.Errorf(ctx, "preserving stale Versions because template reads failed: %v", templateErr)
-		return nil
+		return markReason(reasonAPIError, fmt.Errorf("%w: template reads failed, stale Versions preserved: %v", errIncompleteSync, templateErr))
 	}
 
 	for i := range current.Items {

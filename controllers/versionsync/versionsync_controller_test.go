@@ -663,7 +663,9 @@ func TestApplyTemplateReadFailurePreservesPinsAndBlocksAging(t *testing.T) {
 		"5.0.7": {ChannelGroups: []string{"stable"}, ReleaseImage: "quay.io/release:new"},
 	}
 
-	require.NoError(t, controller.apply(context.Background(), newTestLogger(t), desired))
+	err := controller.apply(context.Background(), newTestLogger(t), desired)
+	require.ErrorIs(t, err, errIncompleteSync, "failed template reads leave the sync incomplete")
+	assert.Equal(t, reasonAPIError, reasonOf(err))
 
 	require.Len(t, store.updated, 2)
 	for _, updated := range store.updated {

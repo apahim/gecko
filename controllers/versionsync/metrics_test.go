@@ -247,3 +247,76 @@ func TestMetricsLabelSet(t *testing.T) {
 	}
 	assert.Equal(t, map[string]bool{"gecko_version_sync_last_success_timestamp_seconds": true, "gecko_version_sync_errors_total": true}, names)
 }
+
+// flakyTemplateList fails WIFConfigTemplate list calls while fail is set.
+type flakyTemplateList struct {
+	client.Client
+	fail *bool
+}
+
+func (c flakyTemplateList) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*privatev1.WIFConfigTemplateList); ok && *c.fail {
+		return errors.New("template catalog unavailable")
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+// A failed WIFConfigTemplate read leaves stale Versions in place, so the
+// catalog sync is incomplete: it is counted as an apply/api_error failure and
+// the success timestamp keeps its previous value.
+func TestSyncMetricsTemplateReadFailureIsIncomplete(t *testing.T) {
+	m := NewMetrics(prometheus.NewRegistry())
+	fail := false
+	store := flakyTemplateList{Client: ciStore(t, ciChannel("good", "4.22.2", "4.22")), fail: &fail}
+	controller := ciTestController(t, store, map[string][]ciTag{"4-good": {accepted("4.22.2")}}).WithMetrics(m)
+
+	controller.sync(context.Background(), newTestLogger(t))
+	first := testutil.ToFloat64(m.lastSuccess)
+	require.Positive(t, first)
+
+	fail = true
+	time.Sleep(10 * time.Millisecond)
+	controller.sync(context.Background(), newTestLogger(t))
+	assert.Equal(t, first, testutil.ToFloat64(m.lastSuccess), "an incomplete sync must not look fresh")
+	assert.InDelta(t, 1, testutil.ToFloat64(m.errors.WithLabelValues(opApply, reasonAPIError)), 0)
+
+	fail = false
+	time.Sleep(10 * time.Millisecond)
+	controller.sync(context.Background(), newTestLogger(t))
+	assert.Greater(t, testutil.ToFloat64(m.lastSuccess), first, "recovery advances the gauge again")
+}
+
+// cancelOnStatusUpdate cancels the sync context when a Channel status is
+// written, which is the reportDefaults step that runs just before the success
+// timestamp is recorded.
+type cancelOnStatusUpdate struct {
+	client.Client
+	cancel context.CancelFunc
+}
+
+func (c cancelOnStatusUpdate) Status() client.SubResourceWriter {
+	return cancelStatusWriter{SubResourceWriter: c.Client.Status(), cancel: c.cancel}
+}
+
+type cancelStatusWriter struct {
+	client.SubResourceWriter
+	cancel context.CancelFunc
+}
+
+func (w cancelStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	w.cancel()
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+
+func TestSyncMetricsCancelDuringReportDefaultsNotSuccess(t *testing.T) {
+	m := NewMetrics(prometheus.NewRegistry())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := cancelOnStatusUpdate{Client: ciStore(t, ciChannel("good", "4.22.2", "4.22")), cancel: cancel}
+	controller := ciTestController(t, store, map[string][]ciTag{"4-good": {accepted("4.22.2")}}).WithMetrics(m)
+
+	controller.sync(ctx, newTestLogger(t))
+	require.Error(t, ctx.Err(), "the test store cancels the context during reportDefaults")
+	assert.Zero(t, testutil.ToFloat64(m.lastSuccess), "a sync cancelled before completion must not record success")
+	assert.Zero(t, counterTotal(t, m))
+}
