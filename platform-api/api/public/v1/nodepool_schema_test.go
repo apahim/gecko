@@ -35,7 +35,11 @@ func TestNodePoolSchemaReleaseVersion(t *testing.T) {
 	}{
 		{version: "4.23.9", valid: true},
 		{version: "5.0.0-ec.6", valid: true},
-		{version: "4.23"},
+		{version: "4.23", valid: true},
+		{version: "5.0", valid: true},
+		{version: "04.23"},
+		{version: "4.023"},
+		{version: "4.23-rc.1"},
 		{version: "4"},
 		{version: "v4.23.9"},
 		{version: "4.23.9-01"},

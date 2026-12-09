@@ -81,6 +81,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 		return reconcile.Result{}, nil
 	}
+	if privatev1.IsMinorRelease(np.Spec.Release.Version) {
+		return r.normalizeMinor(ctx, &np, &cluster)
+	}
 	// Catalog rejection is terminal for this spec, including across restarts
 	// and unrelated status or Channel events. A new generation permits retry.
 	// Keep the last applied release until the upgrade coordinator has approved
@@ -107,6 +110,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if vr := np.Status.VersionResolution; vr != nil &&
 		vr.ReleaseVersion == version &&
 		vr.ChannelGroup == channelGroup {
+		if setResolvedCondition(&np) {
+			if err := r.client.Status().Update(ctx, &np); err != nil {
+				return reconcile.Result{}, fmt.Errorf("nodepool-vr: update resolved status: %w", err)
+			}
+		}
 		r.log.Infof(ctx, "nodepool-vr: nodepool %s: version %s channel %s already resolved, waiting for next event", nodepoolID, version, channelGroup)
 		return reconcile.Result{}, nil
 	}
@@ -139,13 +147,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		CincinnatiChannel: channel,
 		ChannelGroup:      channelGroup,
 	}
-	meta.SetStatusCondition(&np.Status.Conditions, metav1.Condition{
-		Type:               "NodePoolVersionResolved",
-		Status:             metav1.ConditionTrue,
-		Reason:             "VersionResolved",
-		Message:            fmt.Sprintf("Version %s resolved to image %s", version, image),
-		ObservedGeneration: np.Generation,
-	})
+	setResolvedCondition(&np)
 	if err := r.client.Status().Update(ctx, &np); err != nil {
 		if apierrors.IsConflict(err) {
 			return reconcile.Result{}, nil
@@ -155,6 +157,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	r.log.Infof(ctx, "nodepool-vr: nodepool %s: resolved version %s", nodepoolID, version)
 	return reconcile.Result{RequeueAfter: requeueStable}, nil
+}
+
+func setResolvedCondition(np *privatev1.NodePool) bool {
+	vr := np.Status.VersionResolution
+	return meta.SetStatusCondition(&np.Status.Conditions, metav1.Condition{
+		Type:               "NodePoolVersionResolved",
+		Status:             metav1.ConditionTrue,
+		Reason:             "VersionResolved",
+		Message:            fmt.Sprintf("Version %s resolved to image %s", vr.ReleaseVersion, vr.ReleaseImage),
+		ObservedGeneration: np.Generation,
+	})
 }
 
 // buildChannel constructs the Cincinnati channel name from a version string and channel group.

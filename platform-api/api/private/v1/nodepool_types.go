@@ -104,18 +104,20 @@ type NodePoolSpec struct {
 	Taints []TaintSpec `json:"taints,omitempty"`
 }
 
-// NodePoolReleaseSpec defines the complete OpenShift release to install on a node pool.
+// NodePoolReleaseSpec defines the desired OpenShift release for a node pool.
 type NodePoolReleaseSpec struct {
-	// version is the OpenShift version to install.
-	// Specify a complete semantic version, with an optional prerelease and without
-	// a leading "v" (for example, "4.23.9" or "5.0.0-ec.6").
+	// version is the desired OpenShift release. For initial installation, a
+	// major.minor value (for example, "5.0") lets the platform select and pin
+	// an eligible patch in the channel, no newer than the control plane.
+	// Complete semantic versions, including prereleases, are also accepted.
+	// Upgrades require a complete semantic version. Do not include a leading "v".
 	//
 	// +orlop:public
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:XValidation:rule=`self.matches('^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$')`,message="version must be a valid semantic version with an optional prerelease and without a leading 'v' (e.g., 4.14.9 or 5.0.0-ec.6)"
-	// +example="4.23.9"
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?)?$')`,message="version must be major.minor or a complete semantic version without a leading v (e.g., 4.23, 4.23.9 or 5.0.0-ec.6)"
+	// +example="5.0"
 	Version string `json:"version"`
 
 	// channelGroup selects a platform-managed Channel used to choose and resolve

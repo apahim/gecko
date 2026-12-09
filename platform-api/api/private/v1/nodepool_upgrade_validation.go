@@ -11,9 +11,14 @@ import (
 	utilversion "k8s.io/apimachinery/pkg/util/version"
 )
 
-func (p *NodePool) ValidateCreate(_ context.Context) error {
+func (p *NodePool) ValidateCreate(ctx context.Context) error {
 	if p.Spec.Release.UpgradeStartTime != nil {
 		return fmt.Errorf("spec.release.upgradeStartTime may only be set after the NodePool has been installed")
+	}
+	if IsMinorRelease(p.Spec.Release.Version) {
+		if validate := getValidatorDeps().ValidateNodePoolCreateRelease; validate != nil {
+			return validate(ctx, p.Spec.Release.Version, p.Spec.Release.ChannelGroup)
+		}
 	}
 	return nil
 }
@@ -79,10 +84,12 @@ const (
 
 // NodePoolReleaseApproved permits initial installation and maintenance of the
 // observed release. Before the first observed version, the configured installation
-// release keeps reconciling; admission prevents switching it after submission.
+// release keeps reconciling once a release line has been pinned to an exact
+// version; admission prevents switching it after submission.
 // Subsequent releases require persisted coordinator approval.
 func NodePoolReleaseApproved(pool *NodePool) bool {
-	return pool.Status.Version == "" || pool.Spec.Release.Version == pool.Status.Version || NodePoolUpgradeActive(pool)
+	return !IsMinorRelease(pool.Spec.Release.Version) &&
+		(pool.Status.Version == "" || pool.Spec.Release.Version == pool.Status.Version || NodePoolUpgradeActive(pool))
 }
 
 // NodePoolUpgradeActive is also the admission lock on release settings. It must
