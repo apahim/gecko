@@ -66,3 +66,13 @@ affinity: {}
 podAnnotations: {}
 podLabels: {}
 imagePullSecrets: []
+
+podMonitoring:
+  # GMP managed collection (monitoring.googleapis.com/v1 PodMonitoring)
+  # scraping the controller-runtime metrics endpoint on container port
+  # metrics (plain http :8080). The CRD ships with the GMP operator —
+  # present on region clusters, absent on local/dev clusters where applying
+  # the CR would fail the install. Region overlays enable this.
+  enabled: false
+  # Scrape interval (GMP minimum is 5s; 30s is the documented default).
+  interval: 30s

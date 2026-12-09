@@ -12,7 +12,29 @@ spec:
   policyTypes:
     - Ingress
     - Egress
+  {{- if .Values.podMonitoring.enabled }}
+  # Admits only the GMP collector's scrape of the controller-runtime metrics
+  # endpoint (container port metrics): collector pods, in the collector
+  # namespace (gke-gmp-system for GKE managed collection, gmp-system for the
+  # self-managed operator). Every other ingress stays denied.
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values:
+                  - gke-gmp-system
+                  - gmp-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: collector
+      ports:
+        - protocol: TCP
+          port: 8080
+  {{- else }}
   ingress: []
+  {{- end }}
   egress:
     - ports:
         - protocol: UDP

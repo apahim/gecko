@@ -47,6 +47,18 @@ spec:
             - --workers={{ .Values.workers }}
             - --iam-dispatch-enforcement={{ .Values.iamDispatchEnforcement }}
             - --gar-quay-repository={{ .Values.garQuayRepository }}
+          ports:
+            - name: metrics
+              containerPort: 8080
+          livenessProbe:
+            tcpSocket:
+              port: metrics
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            tcpSocket:
+              port: metrics
+            periodSeconds: 10
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       {{- with .Values.nodeSelector }}

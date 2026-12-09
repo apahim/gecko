@@ -8,10 +8,12 @@ import (
 	fstransport "github.com/openshift-online/gecko/controllers/client/transport/firestore"
 	nodepool "github.com/openshift-online/gecko/controllers/nodepool"
 	"github.com/openshift-online/gecko/controllers/nodepool/manifest"
+	"github.com/openshift-online/gecko/controllers/util/fleetmetrics"
 	"github.com/openshift-online/gecko/controllers/util/setup"
 	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
 
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 // NewCommand returns the nodepool subcommand.
@@ -40,6 +42,10 @@ func NewCommand(rf *setup.RootFlags) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("create manager: %w", err)
 			}
+
+			t.WithMetrics(fstransport.NewMetrics(ctrlmetrics.Registry), fstransport.ControllerNodePool)
+
+			fleetmetrics.NewNodePoolCollector(ctrlmetrics.Registry, mgr.GetCache(), log)
 
 			rec := nodepool.New(t, log, mgr.GetClient()).
 				WithIAMDispatchEnforcement(iamEnforcement).
