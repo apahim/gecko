@@ -61,6 +61,8 @@ type Client struct {
 	log   logger.Logger
 	// dialOpts are extra grpc/firestore client options, used to inject emulator settings in tests.
 	dialOpts []option.ClientOption
+	// rec records desire write metrics; nil (the default) disables recording.
+	rec *recorder
 }
 
 // Ensure Client implements transport.Client.
@@ -76,6 +78,14 @@ func New(log logger.Logger, opts ...option.ClientOption) *Client {
 		log:      log,
 		dialOpts: opts,
 	}
+}
+
+// WithMetrics attaches desire-write metrics bound to a controller label
+// (ControllerHC or ControllerNodePool) and returns the client for chaining. Call
+// it once at startup, before any reconciler receives the client.
+func (c *Client) WithMetrics(m *Metrics, controller string) *Client {
+	c.rec = m.forController(controller)
+	return c
 }
 
 // clients returns (or lazily creates) the Firestore client pair for the given MC.
@@ -125,10 +135,13 @@ func (c *Client) Apply(ctx context.Context, targetCluster, groupKey string, mani
 		return nil, err
 	}
 
-	batch := mc.specs.BulkWriter(ctx)
-
-	var jobs []*firestore.BulkWriterJob
-
+	// Validate and build every document before any write is enqueued, so an
+	// input error cannot publish a partial batch.
+	type applyDocs struct {
+		applyID, readID     string
+		applyData, readData map[string]any
+	}
+	docs := make([]applyDocs, 0, len(manifests))
 	for _, raw := range manifests {
 		if len(raw) == 0 {
 			continue
@@ -142,34 +155,48 @@ func (c *Client) Apply(ctx context.Context, targetCluster, groupKey string, mani
 			c.log.Infof(ctx, "firestore transport: Apply %s/%s: unknown Kind for resource %s/%s — using fallback pluralization, add it to kindToResource if incorrect", targetCluster, groupKey, ref.Namespace, ref.Name)
 		}
 
-		// Write ApplyDesire
 		applyID, applyData, err := buildApplyDesireDoc(groupKey, targetCluster, ref, raw)
 		if err != nil {
 			return nil, fmt.Errorf("firestore transport: Apply %s/%s build apply desire: %w", targetCluster, groupKey, err)
 		}
-		applyRef := mc.specs.Collection(collectionApplyDesires).Doc(applyID)
-		job, err := batch.Set(applyRef, applyData)
-		if err != nil {
-			return nil, fmt.Errorf("firestore transport: Apply %s/%s set apply desire: %w", targetCluster, groupKey, err)
-		}
-		jobs = append(jobs, job)
-
-		// Write ReadDesire
 		readID, readData := buildReadDesireDoc(groupKey, targetCluster, ref)
-		readRef := mc.specs.Collection(collectionReadDesires).Doc(readID)
-		job, err = batch.Set(readRef, readData)
-		if err != nil {
-			return nil, fmt.Errorf("firestore transport: Apply %s/%s set read desire: %w", targetCluster, groupKey, err)
-		}
-		jobs = append(jobs, job)
+		docs = append(docs, applyDocs{applyID: applyID, applyData: applyData, readID: readID, readData: readData})
 	}
 
-	batch.Flush()
+	start := time.Now()
+	batch := mc.specs.BulkWriter(ctx)
 
-	for _, job := range jobs {
-		if _, err := job.Results(); err != nil {
-			return nil, fmt.Errorf("firestore transport: Apply %s/%s write error: %w", targetCluster, groupKey, err)
+	var writes []pendingWrite
+	// preErr is a failure enqueueing a write (the bulk writer rejected the
+	// document). Documents already enqueued are still flushed and counted by
+	// settle below.
+	var preErr error
+
+	for _, d := range docs {
+		job, err := batch.Set(mc.specs.Collection(collectionApplyDesires).Doc(d.applyID), d.applyData)
+		if err != nil {
+			preErr = fmt.Errorf("firestore transport: Apply %s/%s set apply desire: %w", targetCluster, groupKey, err)
+			break
 		}
+		writes = append(writes, pendingWrite{kind: kindApply, wait: jobWait(job)})
+
+		job, err = batch.Set(mc.specs.Collection(collectionReadDesires).Doc(d.readID), d.readData)
+		if err != nil {
+			preErr = fmt.Errorf("firestore transport: Apply %s/%s set read desire: %w", targetCluster, groupKey, err)
+			break
+		}
+		writes = append(writes, pendingWrite{kind: kindRead, wait: jobWait(job)})
+	}
+
+	writeErr := settle(c.rec, batch.Flush, writes, start)
+	if preErr != nil {
+		if writeErr != nil {
+			c.log.Errorf(ctx, "firestore transport: Apply %s/%s write error while aborting on an earlier failure: %v", targetCluster, groupKey, writeErr)
+		}
+		return nil, preErr
+	}
+	if writeErr != nil {
+		return nil, fmt.Errorf("firestore transport: Apply %s/%s write error: %w", targetCluster, groupKey, writeErr)
 	}
 
 	c.log.Infof(ctx, "firestore transport: applied %d manifests for %s/%s", len(manifests), targetCluster, groupKey)
@@ -189,8 +216,10 @@ func (c *Client) Observe(ctx context.Context, targetCluster, groupKey string, re
 		return err
 	}
 
+	start := time.Now()
 	batch := mc.specs.BulkWriter(ctx)
-	jobs := make([]*firestore.BulkWriterJob, 0, len(refs))
+	writes := make([]pendingWrite, 0, len(refs))
+	var preErr error
 	for _, r := range refs {
 		ref := kubeapplier.ResourceReference{
 			Group: r.Group, Version: r.Version, Resource: r.Resource, Namespace: r.Namespace, Name: r.Name,
@@ -198,15 +227,21 @@ func (c *Client) Observe(ctx context.Context, targetCluster, groupKey string, re
 		readID, readData := buildReadDesireDoc(groupKey, targetCluster, ref)
 		job, err := batch.Set(mc.specs.Collection(collectionReadDesires).Doc(readID), readData)
 		if err != nil {
-			return fmt.Errorf("firestore transport: Observe %s/%s set read desire: %w", targetCluster, groupKey, err)
+			preErr = fmt.Errorf("firestore transport: Observe %s/%s set read desire: %w", targetCluster, groupKey, err)
+			break
 		}
-		jobs = append(jobs, job)
+		writes = append(writes, pendingWrite{kind: kindRead, wait: jobWait(job)})
 	}
-	batch.Flush()
-	for _, job := range jobs {
-		if _, err := job.Results(); err != nil {
-			return fmt.Errorf("firestore transport: Observe %s/%s write error: %w", targetCluster, groupKey, err)
+
+	writeErr := settle(c.rec, batch.Flush, writes, start)
+	if preErr != nil {
+		if writeErr != nil {
+			c.log.Errorf(ctx, "firestore transport: Observe %s/%s write error while aborting on an earlier failure: %v", targetCluster, groupKey, writeErr)
 		}
+		return preErr
+	}
+	if writeErr != nil {
+		return fmt.Errorf("firestore transport: Observe %s/%s write error: %w", targetCluster, groupKey, writeErr)
 	}
 	return nil
 }
@@ -357,6 +392,7 @@ func (c *Client) Delete(ctx context.Context, targetCluster, groupKey string) err
 	// Process in chunks to stay within Firestore's 500-write-per-transaction
 	// limit. Each resource requires 3 writes (Set DeleteDesire, Delete
 	// ReadDesire, Delete ApplyDesire).
+	start := time.Now()
 	var errs []error
 	for i := 0; i < len(applySnaps); i += maxDeleteBatchSize {
 		end := i + maxDeleteBatchSize
@@ -394,10 +430,14 @@ func (c *Client) Delete(ctx context.Context, targetCluster, groupKey string) err
 			}
 			return nil
 		})
+		// Count once per chunk, after RunTransaction returns: the callback above
+		// is re-run on aborted transactions and must not count.
+		c.rec.countWrites(kindDelete, resultOf(err), len(chunk))
 		if err != nil {
 			errs = append(errs, fmt.Errorf("chunk %d-%d: %w", i, end-1, err))
 		}
 	}
+	c.rec.observeSince(start)
 
 	if len(errs) > 0 {
 		return fmt.Errorf("firestore transport: Delete %s/%s: %d chunk(s) failed: %w", targetCluster, groupKey, len(errs), errors.Join(errs...))

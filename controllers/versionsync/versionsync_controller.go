@@ -2,6 +2,7 @@ package versionsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -48,6 +49,7 @@ type Controller struct {
 	log                     logger.Logger
 	apiClient               client.Client
 	eligibilityInterval     time.Duration
+	metrics                 *Metrics
 }
 
 func NewController(
@@ -74,6 +76,12 @@ func (c *Controller) SetEligibilityInterval(interval time.Duration) *Controller 
 	if interval > 0 {
 		c.eligibilityInterval = interval
 	}
+	return c
+}
+
+// WithMetrics attaches version-sync metrics. A nil value keeps metrics off.
+func (c *Controller) WithMetrics(m *Metrics) *Controller {
+	c.metrics = m
 	return c
 }
 
@@ -111,10 +119,12 @@ func (c *Controller) sync(ctx context.Context, log logger.Logger) {
 	channels, err := c.channels(ctx)
 	if err != nil {
 		log.Errorf(ctx, "list channels failed, preserving previous version snapshot: %v", err)
+		c.recordFailure(ctx, opListChannels, err)
 		return
 	}
 	if len(channels) == 0 {
 		log.Error(ctx, "no Channel resources found, preserving previous version snapshot")
+		c.recordFailure(ctx, opListChannels, markReason(reasonNoChannels, errNoChannels))
 		return
 	}
 	var desired map[string]privatev1.VersionSpec
@@ -125,15 +135,31 @@ func (c *Controller) sync(ctx context.Context, log logger.Logger) {
 	}
 	if err != nil {
 		log.Errorf(ctx, "fetch failed, preserving previous version snapshot: %v", err)
+		c.recordFailure(ctx, opFetch, err)
 		c.reportDefaults(ctx, log, channels, nil, "FetchFailed")
 		return
 	}
 	if err := c.apply(ctx, log, desired); err != nil {
+		if errors.Is(err, errIncompleteSync) {
+			// The desired snapshot was applied; only stale-Version aging was
+			// skipped. Count the failure and leave the success timestamp
+			// alone so a persistent template-read failure cannot look fresh.
+			log.Errorf(ctx, "sync incomplete: %v", err)
+			c.recordFailure(ctx, opApply, err)
+			c.reportDefaults(ctx, log, channels, desired, "")
+			c.refreshEligibility(ctx, log)
+			return
+		}
 		log.Errorf(ctx, "apply failed: %v", err)
+		c.recordFailure(ctx, opApply, err)
 		c.reportDefaults(ctx, log, channels, nil, "ApplyFailed")
 		return
 	}
 	c.reportDefaults(ctx, log, channels, desired, "")
+	// A sync canceled while reporting defaults did not complete.
+	if ctx.Err() == nil {
+		c.metrics.recordSuccess()
+	}
 	// Refresh availability immediately so post-apply generation bumps get a
 	// current observedGeneration instead of waiting for the fast loop.
 	c.refreshEligibility(ctx, log)
@@ -143,7 +169,7 @@ func (c *Controller) sync(ctx context.Context, log logger.Logger) {
 func (c *Controller) fetchCIVersions(ctx context.Context, channels []privatev1.Channel) (map[string]privatev1.VersionSpec, error) {
 	availableStreams, err := c.releaseControllerClient.ListStreams(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("discover CI streams: %w", err)
+		return nil, fmt.Errorf("discover CI streams: %w", markReason(reasonUpstreamUnavailable, err))
 	}
 	versions := make(map[string]privatev1.VersionSpec)
 	streams := make(map[string][]versionresolution.ReleaseInfo)
@@ -163,7 +189,7 @@ func (c *Controller) fetchCIVersions(ctx context.Context, channels []privatev1.C
 				var err error
 				releases, err = c.releaseControllerClient.ListReleases(ctx, stream)
 				if err != nil {
-					return nil, fmt.Errorf("channel %q: %w", channel.Name, err)
+					return nil, fmt.Errorf("channel %q: %w", channel.Name, markReason(reasonUpstreamUnavailable, err))
 				}
 				streams[stream] = releases
 			}
@@ -173,7 +199,7 @@ func (c *Controller) fetchCIVersions(ctx context.Context, channels []privatev1.C
 				}
 				spec, exists := versions[release.Version]
 				if exists && spec.ReleaseImage != release.Payload {
-					return nil, fmt.Errorf("version %q has conflicting release payloads", release.Version)
+					return nil, markReason(reasonInvalidData, fmt.Errorf("version %q has conflicting release payloads", release.Version))
 				}
 				spec.ReleaseImage = release.Payload
 				if !containsString(spec.ChannelGroups, channel.Name) {
@@ -184,11 +210,11 @@ func (c *Controller) fetchCIVersions(ctx context.Context, channels []privatev1.C
 			}
 		}
 		if !matched {
-			return nil, fmt.Errorf("channel %q has no matching CI streams at or above minimumSupportedVersion %q", channel.Name, channel.Spec.MinimumSupportedVersion)
+			return nil, markReason(reasonInvalidData, fmt.Errorf("channel %q has no matching CI streams at or above minimumSupportedVersion %q", channel.Name, channel.Spec.MinimumSupportedVersion))
 		}
 	}
 	if len(versions) == 0 {
-		return nil, fmt.Errorf("no discovered CI streams returned supported accepted releases")
+		return nil, markReason(reasonInvalidData, fmt.Errorf("no discovered CI streams returned supported accepted releases"))
 	}
 	return versions, nil
 }
@@ -255,7 +281,7 @@ func (c *Controller) fetchVersions(
 
 			for minor := startMinor; emptyMinorCount < maxConsecutiveMissingMinors; minor++ {
 				if probeCount >= maxChannelProbes {
-					return nil, fmt.Errorf("cincinnati channel probe limit %d exceeded", maxChannelProbes)
+					return nil, markReason(reasonInvalidData, fmt.Errorf("cincinnati channel probe limit %d exceeded", maxChannelProbes))
 				}
 				probeCount++
 
@@ -269,7 +295,7 @@ func (c *Controller) fetchVersions(
 				releases, err := c.cincinnatiClient.ListReleases(ctx, channel)
 				if err != nil {
 					// Do not apply a partial snapshot.
-					return nil, fmt.Errorf("fetch channel %q: %w", channel, err)
+					return nil, fmt.Errorf("fetch channel %q: %w", channel, markReason(reasonUpstreamUnavailable, err))
 				}
 
 				if len(releases) == 0 {
@@ -286,7 +312,7 @@ func (c *Controller) fetchVersions(
 						continue
 					}
 					if release.Payload == "" {
-						return nil, fmt.Errorf("release %q has no payload", release.Version)
+						return nil, markReason(reasonInvalidData, fmt.Errorf("release %q has no payload", release.Version))
 					}
 
 					spec, exists := versions[release.Version]
@@ -297,7 +323,7 @@ func (c *Controller) fetchVersions(
 						}
 					} else {
 						if spec.ReleaseImage != release.Payload {
-							return nil, fmt.Errorf("version %q has conflicting release payloads", release.Version)
+							return nil, markReason(reasonInvalidData, fmt.Errorf("version %q has conflicting release payloads", release.Version))
 						}
 						if !containsString(spec.ChannelGroups, group) {
 							spec.ChannelGroups = append(spec.ChannelGroups, group)
@@ -318,7 +344,7 @@ func (c *Controller) fetchVersions(
 	}
 
 	if channelCount == 0 || len(versions) == 0 {
-		return nil, fmt.Errorf("no Cincinnati channels returned releases")
+		return nil, markReason(reasonInvalidData, fmt.Errorf("no Cincinnati channels returned releases"))
 	}
 
 	log.Infof(
@@ -334,7 +360,7 @@ func (c *Controller) fetchVersions(
 func (c *Controller) channels(ctx context.Context) ([]privatev1.Channel, error) {
 	var channels privatev1.ChannelList
 	if err := c.apiClient.List(ctx, &channels); err != nil {
-		return nil, fmt.Errorf("list channels: %w", err)
+		return nil, fmt.Errorf("list channels: %w", markReason(reasonAPIError, err))
 	}
 
 	sort.Slice(channels.Items, func(i, j int) bool { return channels.Items[i].Name < channels.Items[j].Name })
@@ -378,6 +404,11 @@ func nextSpec(
 	return next, nil
 }
 
+// errIncompleteSync reports that apply finished the desired snapshot but could
+// not complete stale-Version aging because template reads failed. The sync is
+// counted as a failure and must not advance the success timestamp.
+var errIncompleteSync = errors.New("incomplete catalog sync")
+
 func (c *Controller) apply(
 	ctx context.Context,
 	log logger.Logger,
@@ -385,7 +416,7 @@ func (c *Controller) apply(
 ) error {
 	var current privatev1.VersionList
 	if err := c.apiClient.List(ctx, &current); err != nil {
-		return fmt.Errorf("list versions: %w", err)
+		return fmt.Errorf("list versions: %w", markReason(reasonAPIError, err))
 	}
 
 	templates, templateErr := c.templates(ctx)
@@ -418,7 +449,7 @@ func (c *Controller) apply(
 
 		version.Spec = next
 		if err := c.apiClient.Update(ctx, version); err != nil {
-			return fmt.Errorf("update version %q: %w", name, err)
+			return fmt.Errorf("update version %q: %w", name, markReason(reasonAPIError, err))
 		}
 
 		log.Infof(ctx, "updated Version %s", name)
@@ -446,7 +477,7 @@ func (c *Controller) apply(
 		}
 
 		if err := c.apiClient.Create(ctx, version); err != nil {
-			return fmt.Errorf("create version %q: %w", name, err)
+			return fmt.Errorf("create version %q: %w", name, markReason(reasonAPIError, err))
 		}
 
 		log.Infof(ctx, "created Version %s", name)
@@ -458,7 +489,7 @@ func (c *Controller) apply(
 	// retained until template reads recover.
 	if templateErr != nil {
 		log.Errorf(ctx, "preserving stale Versions because template reads failed: %v", templateErr)
-		return nil
+		return markReason(reasonAPIError, fmt.Errorf("%w: template reads failed, stale Versions preserved: %w", errIncompleteSync, templateErr))
 	}
 
 	for i := range current.Items {
@@ -468,7 +499,7 @@ func (c *Controller) apply(
 		}
 
 		if err := c.apiClient.Delete(ctx, version); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("delete stale version %q: %w", version.Name, err)
+			return fmt.Errorf("delete stale version %q: %w", version.Name, markReason(reasonAPIError, err))
 		}
 
 		log.Infof(ctx, "deleted stale Version %s", version.Name)
@@ -500,7 +531,7 @@ func channelMinimum(channel privatev1.Channel) (int, int, error) {
 	value := channel.Spec.MinimumSupportedVersion
 	major, minor, valid := parseMajorMinor(value)
 	if !valid || major < 0 || minor < 0 || fmt.Sprintf("%d.%d", major, minor) != value {
-		return 0, 0, fmt.Errorf("channel %q has invalid minimumSupportedVersion %q", channel.Name, value)
+		return 0, 0, markReason(reasonInvalidData, fmt.Errorf("channel %q has invalid minimumSupportedVersion %q", channel.Name, value))
 	}
 	return major, minor, nil
 }

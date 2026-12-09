@@ -16,6 +16,16 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
+{{/*
+Selector labels used only by the PodMonitoring. The Deployment keeps its literal
+spec.selector because a Deployment's selector is immutable; a source test pins
+this helper to those literal lines.
+*/}}
+{{- define "gecko-replication.selectorLabels" -}}
+app.kubernetes.io/name: gecko-replication
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
 {{- define "gecko-replication.validateValues" -}}
 {{- if .Values.enabled -}}
 {{- $_ := required "region is required" .Values.region -}}

@@ -1,0 +1,25 @@
+{{- if .Values.podMonitoring.enabled }}
+apiVersion: monitoring.googleapis.com/v1
+kind: PodMonitoring
+metadata:
+  name: {{ include "gecko-slug.fullname" . }}
+  labels:
+    {{- include "gecko-slug.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "gecko-slug.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: metrics
+      interval: {{ .Values.podMonitoring.interval }}
+      metricRelabeling:
+        # Keeps Gecko and replication series plus the controller-runtime
+        # operational families (reconcile, workqueue, client-go REST, Go
+        # runtime, process), histograms included. certwatcher and
+        # leader-election series are excluded because controllers run no
+        # webhooks and leader election is off. Relabel regexes are fully
+        # anchored, so the trailing .* inside the group is required.
+        - action: keep
+          regex: ^(?:(gecko_|replication_|controller_runtime_|workqueue_|rest_client_|go_|process_).*)$
+          sourceLabels: [__name__]
+{{- end }}

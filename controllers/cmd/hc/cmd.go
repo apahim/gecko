@@ -8,6 +8,7 @@ import (
 
 	fstransport "github.com/openshift-online/gecko/controllers/client/transport/firestore"
 	hc "github.com/openshift-online/gecko/controllers/hc"
+	"github.com/openshift-online/gecko/controllers/util/fleetmetrics"
 	"github.com/openshift-online/gecko/controllers/util/setup"
 	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
 
@@ -16,6 +17,7 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -60,6 +62,9 @@ func NewCommand(rf *setup.RootFlags) *cobra.Command {
 			if err := mgr.GetFieldIndexer().IndexField(ctx, &privatev1.NodePool{}, hc.NodePoolClusterIDField, nodePoolClusterID); err != nil {
 				return fmt.Errorf("index nodepools by cluster ID: %w", err)
 			}
+
+			t.WithMetrics(fstransport.NewMetrics(ctrlmetrics.Registry), fstransport.ControllerHC)
+			fleetmetrics.NewClusterCollector(ctrlmetrics.Registry, mgr.GetCache(), log)
 
 			rec := hc.New(t, log, mgr.GetClient(), customerLabels, pullSecretStoreName, pullSecretGCPKey,
 				hc.WithSpannerEtcd(spannerEtcdEnabled)).
