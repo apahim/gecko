@@ -45,6 +45,8 @@ type podMonitoringChart struct {
 
 var podMonitoringCharts = []podMonitoringChart{
 	{name: "gecko-hc"},
+	{name: "gecko-nodepool"},
+	{name: "gecko-version-sync"},
 }
 
 // podMonitoring is the strict shape of a controller PodMonitoring. Decoding
