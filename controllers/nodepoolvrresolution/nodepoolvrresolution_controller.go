@@ -69,16 +69,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if np.Spec.Release.Version == "" {
 		return r.inheritVersion(ctx, &np, &cluster)
 	}
-	// Customer-selected catalog rejections are terminal for this spec, including
-	// across restarts. Inherited initial targets can wait for catalog recovery.
 	// Keep the last applied release until the upgrade coordinator has approved
 	// exactly this desired version, channel, and schedule. Initial installs pass.
 	if !privatev1.NodePoolReleaseApproved(&np) {
 		return reconcile.Result{RequeueAfter: 30 * time.Second}, nil
-	}
-	inherited := inheritedInitialRelease(&np)
-	if !inherited && catalog.ResolutionRejected(meta.FindStatusCondition(np.Status.Conditions, "NodePoolVersionResolved"), np.Generation) {
-		return reconcile.Result{}, nil
 	}
 	version := np.Spec.Release.Version
 
@@ -112,21 +106,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		if !errors.As(err, &unavailable) {
 			return reconcile.Result{}, fmt.Errorf("nodepool-vr: catalog lookup for nodepool %s: %w", nodepoolID, err)
 		}
-		if meta.SetStatusCondition(&np.Status.Conditions, metav1.Condition{
-			Type:               "NodePoolVersionResolved",
-			Status:             metav1.ConditionFalse,
-			Reason:             unavailable.Reason,
-			Message:            unavailable.Message,
-			ObservedGeneration: np.Generation,
-		}) {
-			if err := r.client.Status().Update(ctx, &np); err != nil && !apierrors.IsConflict(err) {
-				return reconcile.Result{}, fmt.Errorf("nodepool-vr: update nodepool status %s: %w", nodepoolID, err)
-			}
-		}
-		if inherited {
-			return reconcile.Result{RequeueAfter: 30 * time.Second}, nil
-		}
-		return reconcile.Result{}, nil
+		return r.waitForRelease(ctx, &np, metav1.ConditionFalse, unavailable.Reason, unavailable.Message)
 	}
 
 	// Write VR result and NodePoolVersionResolved condition to status.
