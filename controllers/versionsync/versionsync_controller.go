@@ -156,7 +156,7 @@ func (c *Controller) sync(ctx context.Context, log logger.Logger) {
 		return
 	}
 	c.reportDefaults(ctx, log, channels, desired, "")
-	// A sync cancelled while reporting defaults did not complete.
+	// A sync canceled while reporting defaults did not complete.
 	if ctx.Err() == nil {
 		c.metrics.recordSuccess()
 	}
@@ -489,7 +489,7 @@ func (c *Controller) apply(
 	// retained until template reads recover.
 	if templateErr != nil {
 		log.Errorf(ctx, "preserving stale Versions because template reads failed: %v", templateErr)
-		return markReason(reasonAPIError, fmt.Errorf("%w: template reads failed, stale Versions preserved: %v", errIncompleteSync, templateErr))
+		return markReason(reasonAPIError, fmt.Errorf("%w: template reads failed, stale Versions preserved: %w", errIncompleteSync, templateErr))
 	}
 
 	for i := range current.Items {

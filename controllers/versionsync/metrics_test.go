@@ -317,6 +317,6 @@ func TestSyncMetricsCancelDuringReportDefaultsNotSuccess(t *testing.T) {
 
 	controller.sync(ctx, newTestLogger(t))
 	require.Error(t, ctx.Err(), "the test store cancels the context during reportDefaults")
-	assert.Zero(t, testutil.ToFloat64(m.lastSuccess), "a sync cancelled before completion must not record success")
+	assert.Zero(t, testutil.ToFloat64(m.lastSuccess), "a sync canceled before completion must not record success")
 	assert.Zero(t, counterTotal(t, m))
 }
