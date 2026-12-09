@@ -242,15 +242,14 @@ func main() {
 	}
 	releaseValidator.featureFlags = featureFlagEvaluator
 	privatev1.SetValidatorDeps(privatev1.ValidatorDeps{
-		ValidateClusterCreateRelease:  releaseValidator.ValidateCreate,
-		ValidateClusterInfraID:        infraIDValidator.Validate,
-		RoleExists:                    stores.RoleExists,
-		PlatformRoleExists:            stores.PlatformRoleExists,
-		ValidateNodePoolUpgrade:       upgradeValidator.Validate,
-		ValidateNodePoolCreateRelease: releaseValidator.Validate,
-		ValidateClusterRelease:        releaseValidator.Validate,
-		WIFConfigTemplate:             templateLookup,
-		AllowIAMApplicationWrites:     allowIAMApplications,
+		ValidateClusterCreateRelease: releaseValidator.ValidateCreate,
+		ValidateClusterInfraID:       infraIDValidator.Validate,
+		RoleExists:                   stores.RoleExists,
+		PlatformRoleExists:           stores.PlatformRoleExists,
+		ValidateNodePoolUpgrade:      upgradeValidator.Validate,
+		ValidateClusterRelease:       releaseValidator.Validate,
+		WIFConfigTemplate:            templateLookup,
+		AllowIAMApplicationWrites:    allowIAMApplications,
 	})
 
 	publicResources := getPublicResources()

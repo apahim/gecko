@@ -54,7 +54,7 @@ func TestUpgradeStartTimeOnlyExposedOnNodePool(t *testing.T) {
 }
 
 func TestNodePoolInitialVersionCreatePublicAPI(t *testing.T) {
-	for _, version := range []string{"", "5.0", "5.0.4"} {
+	for _, version := range []string{"", "5.0.4", "5.0.0-ec.6"} {
 		t.Run(version, func(t *testing.T) {
 			privateScheme, publicScheme := runtime.NewScheme(), runtime.NewScheme()
 			if err := privatev1.AddToScheme(privateScheme); err != nil {
@@ -93,7 +93,7 @@ func TestNodePoolInitialVersionCreatePublicAPI(t *testing.T) {
 				t.Fatal(err)
 			}
 			stored := obj.(*privatev1.NodePool)
-			wantApproved := version != "" && !privatev1.IsMinorRelease(version)
+			wantApproved := version != ""
 			if stored.Spec.Release.Version != version || stored.Status.VersionResolution != nil || privatev1.NodePoolReleaseApproved(stored) != wantApproved {
 				t.Fatal("creation must preserve the request and hold unresolved versions for server-side normalization")
 			}

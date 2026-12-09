@@ -58,8 +58,6 @@ type storeClient struct {
 	cluster      *privatev1.Cluster
 	version      *privatev1.Version
 	versionErr   error
-	versions     []privatev1.Version
-	listErr      error
 	updateErr    error
 	npGetErr     error
 	clsGetErr    error
@@ -102,13 +100,7 @@ func (m *storeClient) Get(_ context.Context, key client.ObjectKey, obj client.Ob
 
 func (m *storeClient) Status() client.SubResourceWriter { return m.statusWriter }
 
-func (m *storeClient) List(_ context.Context, obj client.ObjectList, _ ...client.ListOption) error {
-	if m.listErr != nil {
-		return m.listErr
-	}
-	if list, ok := obj.(*privatev1.VersionList); ok {
-		list.Items = m.versions
-	}
+func (m *storeClient) List(_ context.Context, _ client.ObjectList, _ ...client.ListOption) error {
 	return nil
 }
 func (m *storeClient) Create(_ context.Context, _ client.Object, _ ...client.CreateOption) error {
@@ -365,8 +357,8 @@ func TestReconciler_AlreadyResolved_SkipsWithoutCatalog(t *testing.T) {
 	assert.False(t, store.statusWriter.called, "status must not be updated when already resolved")
 }
 
-func TestReconciler_MinorWaitingConditionRecoversWithCachedResolution(t *testing.T) {
-	np := makeNP("cluster-1", "np-1", "5.0")
+func TestReconciler_InheritedWaitingConditionRecoversWithCachedResolution(t *testing.T) {
+	np := makeNP("cluster-1", "np-1", "")
 	np.Status.VersionResolution = &privatev1.VersionResolutionResult{
 		ReleaseVersion: "5.0.4", ChannelGroup: "candidate", ReleaseImage: "original",
 	}
@@ -495,137 +487,20 @@ func TestReconciler_ResolvesVersion_StatusUpdateError(t *testing.T) {
 	require.ErrorContains(t, err, "update nodepool status")
 }
 
-func TestReconciler_MinorSelectsAndPinsRelease(t *testing.T) {
-	stable := func(version string) *privatev1.Version { return catalogVersion(version, "image-"+version, "stable") }
+func TestReconciler_InheritanceTransientErrors(t *testing.T) {
 	for _, tc := range []struct {
-		name, requested, target, observed, channel, want string
-		releases                                         []*privatev1.Version
+		name, want string
+		updateErr  error
 	}{
-		{name: "initial target bounds selection", requested: "5.0", target: "5.0.4", channel: "stable", want: "5.0.4", releases: []*privatev1.Version{stable("5.0.3"), stable("5.0.4"), stable("5.0.10")}},
-		{name: "observed control plane wins during upgrades", requested: "5.0", target: "5.0.10", observed: "5.0.3", channel: "stable", want: "5.0.3", releases: []*privatev1.Version{stable("5.0.3"), stable("5.0.4")}},
-		{name: "older minor uses semantic ordering", requested: "5.0", target: "5.1.0", channel: "stable", want: "5.0.10", releases: []*privatev1.Version{stable("5.0.9"), stable("5.0.10"), stable("5.1.0")}},
-		{name: "channel membership is required", requested: "5.0", target: "5.0.4", channel: "stable", want: "5.0.3", releases: []*privatev1.Version{stable("5.0.3"), catalogVersion("5.0.4", "candidate-image", "candidate")}},
-		{name: "candidate prereleases remain eligible", requested: "5.1", target: "5.1.0-ec.10", channel: "candidate", want: "5.1.0-ec.10", releases: []*privatev1.Version{catalogVersion("5.1.0-ec.9", "image-ec9", "candidate"), catalogVersion("5.1.0-ec.10", "image-ec10", "candidate"), catalogVersion("5.1.0", "ga-image", "candidate")}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			np := makeNP("cluster-1", "np-1", tc.requested)
-			np.Spec.Release.ChannelGroup = tc.channel
-			cluster := makeCluster("cluster-1")
-			cluster.Namespace = np.Namespace
-			cluster.Spec.Release.Version = tc.target
-			if tc.observed != "" {
-				cluster.Status.HostedClusterResult = &privatev1.HostedClusterResult{Version: tc.observed}
-			}
-			objects := []client.Object{np, cluster}
-			for _, release := range tc.releases {
-				objects = append(objects, release)
-			}
-			apiClient := fake.NewClientBuilder().WithScheme(setup.NewScheme()).WithStatusSubresource(np).WithObjects(objects...).Build()
-			r := NewReconciler(newTestLogger(t), apiClient)
-			result, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
-			require.NoError(t, err)
-			require.Positive(t, result.RequeueAfter)
-			require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
-			require.Equal(t, tc.want, np.Spec.Release.Version)
-			require.Nil(t, np.Status.VersionResolution, "the concrete target must be persisted before image resolution")
-			_, err = r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
-			require.NoError(t, err)
-			require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
-			require.Equal(t, tc.want, np.Status.VersionResolution.ReleaseVersion)
-			require.True(t, meta.IsStatusConditionTrue(np.Status.Conditions, "NodePoolVersionResolved"))
-		})
-	}
-}
-
-func TestReconciler_MinorWaitsForEligibleRelease(t *testing.T) {
-	for _, tc := range []struct {
-		name, target, channel, reason string
-		status                        metav1.ConditionStatus
-	}{
-		{name: "parent still has a minor", target: "5.0", channel: "stable", reason: "WaitingForControlPlaneVersion", status: metav1.ConditionUnknown},
-		{name: "parent has no version", channel: "stable", reason: "WaitingForControlPlaneVersion", status: metav1.ConditionUnknown},
-		{name: "patch is ahead of the control plane", target: "5.0.3", channel: "stable", reason: "NoEligibleRelease", status: metav1.ConditionFalse},
-		{name: "release is outside the requested channel", target: "5.0.4", channel: "candidate", reason: "NoEligibleRelease", status: metav1.ConditionFalse},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			np := makeNP("cluster-1", "np-1", "5.0")
-			np.Spec.Release.ChannelGroup = tc.channel
-			cluster := makeCluster("cluster-1")
-			cluster.Namespace = np.Namespace
-			cluster.Spec.Release.Version = tc.target
-			apiClient := fake.NewClientBuilder().WithScheme(setup.NewScheme()).WithStatusSubresource(np).
-				WithObjects(np, cluster, catalogVersion("5.0.4", "image", "stable")).Build()
-			r := NewReconciler(newTestLogger(t), apiClient)
-			for range 2 {
-				result, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
-				require.NoError(t, err)
-				require.Positive(t, result.RequeueAfter)
-				require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
-				require.Equal(t, "5.0", np.Spec.Release.Version)
-				require.Nil(t, np.Status.VersionResolution)
-				condition := meta.FindStatusCondition(np.Status.Conditions, "NodePoolVersionResolved")
-				require.NotNil(t, condition)
-				require.Equal(t, tc.reason, condition.Reason)
-				require.Equal(t, tc.status, condition.Status)
-			}
-			// The same request recovers when its parent and channel become eligible.
-			cluster.Spec.Release.Version = "5.0.4"
-			require.NoError(t, apiClient.Update(t.Context(), cluster))
-			if tc.channel == "candidate" {
-				var release privatev1.Version
-				require.NoError(t, apiClient.Get(t.Context(), client.ObjectKey{Name: "5.0.4"}, &release))
-				release.Spec.ChannelGroups = []string{"candidate"}
-				require.NoError(t, apiClient.Update(t.Context(), &release))
-			}
-			_, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
-			require.NoError(t, err)
-			require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
-			require.Equal(t, "5.0.4", np.Spec.Release.Version)
-		})
-	}
-}
-
-func TestReconciler_MinorPinSurvivesCatalogChanges(t *testing.T) {
-	np := makeNP("cluster-1", "np-1", "5.0")
-	np.Spec.Release.ChannelGroup = "stable"
-	cluster := makeCluster("cluster-1")
-	cluster.Namespace, cluster.Spec.Release.Version = np.Namespace, "5.0.4"
-	apiClient := fake.NewClientBuilder().WithScheme(setup.NewScheme()).WithStatusSubresource(np).
-		WithObjects(np, cluster, catalogVersion("5.0.4", "original", "stable")).Build()
-	r := NewReconciler(newTestLogger(t), apiClient)
-	_, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
-	require.NoError(t, err)
-	cluster.Spec.Release.Version = "5.0.5"
-	require.NoError(t, apiClient.Update(t.Context(), cluster))
-	require.NoError(t, apiClient.Create(t.Context(), catalogVersion("5.0.5", "new-patch", "stable")))
-	_, err = r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
-	require.NoError(t, err)
-	require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
-	require.Equal(t, "5.0.4", np.Spec.Release.Version)
-	require.Equal(t, "original", np.Status.VersionResolution.ReleaseImage)
-	resourceVersion := np.ResourceVersion
-	_, err = r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
-	require.NoError(t, err)
-	require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
-	require.Equal(t, resourceVersion, np.ResourceVersion, "a pinned, resolved release must not churn status")
-}
-
-func TestReconciler_MinorTransientErrors(t *testing.T) {
-	for _, tc := range []struct {
-		name, want         string
-		listErr, updateErr error
-	}{
-		{name: "catalog list", listErr: errors.New("cache not synchronized"), want: "list release catalog"},
 		{name: "pin update", updateErr: errors.New("storage unavailable"), want: "pin nodepool release"},
 		{name: "pin conflict", updateErr: conflictErr()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			np := makeNP("cluster-1", "np-1", "5.0")
+			np := makeNP("cluster-1", "np-1", "")
 			cluster := makeCluster("cluster-1")
 			cluster.Spec.Release.Version = "5.0.4"
 			r, store := buildReconciler(t, np, cluster, nil, nil, nil, nil)
-			store.versions = []privatev1.Version{*catalogVersion("5.0.4", "image", "candidate")}
-			store.listErr, store.updateErr = tc.listErr, tc.updateErr
+			store.updateErr = tc.updateErr
 			result, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
 			if tc.want != "" {
 				require.ErrorContains(t, err, tc.want)
@@ -633,7 +508,7 @@ func TestReconciler_MinorTransientErrors(t *testing.T) {
 				require.NoError(t, err)
 				require.Positive(t, result.RequeueAfter)
 			}
-			require.Equal(t, "5.0", store.nodepool.Spec.Release.Version)
+			require.Empty(t, store.nodepool.Spec.Release.Version)
 		})
 	}
 }

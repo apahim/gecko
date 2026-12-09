@@ -66,8 +66,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{}, fmt.Errorf("nodepool-vr: get cluster %s: %w", clusterID, err)
 	}
 
-	if np.Spec.Release.Version == "" || privatev1.IsMinorRelease(np.Spec.Release.Version) {
-		return r.normalizeInitialRelease(ctx, &np, &cluster)
+	if np.Spec.Release.Version == "" {
+		return r.inheritVersion(ctx, &np, &cluster)
 	}
 	// Catalog rejection is terminal for this spec, including across restarts
 	// and unrelated status or Channel events. A new generation permits retry.

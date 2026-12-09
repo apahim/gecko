@@ -85,9 +85,6 @@ type ValidatorDeps struct {
 	RoleExists              func(context.Context, string, string) (bool, error)
 	PlatformRoleExists      func(context.Context, string) (bool, error)
 	ValidateNodePoolUpgrade func(context.Context, *NodePool, string) error
-	// ValidateNodePoolCreateRelease checks initial release-line requests against
-	// the Version catalog. Existing complete-version creation is unchanged.
-	ValidateNodePoolCreateRelease func(context.Context, string, string) error
 	// ValidateClusterRelease reports whether the Version catalog offers a
 	// release version in a channel group. It receives the effective channel
 	// group (empty spec values already defaulted).
