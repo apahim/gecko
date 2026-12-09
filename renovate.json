@@ -1,4 +1,12 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>openshift-online/gcp-hcp//renovate/default"]
+  "extends": ["github>openshift-online/gcp-hcp//renovate/default"],
+  "packageRules": [
+    {
+      "description": "kube-openapi master requires structured-merge-diff/v7 and go 1.27, incompatible with the k8s 0.37.x stack (smd/v6). Lift this hold when the k8s stack is bumped to 0.38+.",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["k8s.io/kube-openapi"],
+      "enabled": false
+    }
+  ]
 }

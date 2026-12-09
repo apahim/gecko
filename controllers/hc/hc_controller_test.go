@@ -242,6 +242,7 @@ func buildReadyCluster(clusterID, version string) *privatev1.Cluster {
 	c.SetFinalizers([]string{constants.FinalizerCluster})
 	c.Spec = privatev1.ClusterSpec{
 		SafeName: privatev1.DefaultSafeName(clusterID, c.UID),
+		Slug:     "user",
 		InfraID:  "infra-xyz",
 		Release:  privatev1.ClusterReleaseSpec{Version: version},
 		Platform: privatev1.ClusterPlatformSpec{

@@ -500,3 +500,77 @@ func TestClusterValidateCreate_IngressEmail(t *testing.T) {
 		})
 	}
 }
+
+func slugCluster(slug string) *Cluster {
+	c := &Cluster{}
+	c.SetName("cluster-name")
+	c.SetUID(types.UID("550e8400-e29b-41d4-a716-446655440000"))
+	c.Spec.SafeName = DefaultSafeName(c.Name, c.UID)
+	c.Spec.Slug = slug
+	return c
+}
+
+func TestClusterValidateCreate_RejectsPresetSlug(t *testing.T) {
+	cluster := slugCluster("a1b2c3d4")
+
+	if err := cluster.ValidateCreate(t.Context()); err == nil {
+		t.Fatal("expected slug validation error")
+	}
+}
+
+func TestClusterValidateUpdate_SlugImmutable(t *testing.T) {
+	oldCluster := slugCluster("a1b2c3d4")
+	newCluster := oldCluster.DeepCopy()
+	newCluster.Spec.Slug = "a1b2c3d4a"
+
+	if err := newCluster.ValidateUpdate(t.Context(), oldCluster); err == nil {
+		t.Fatal("expected slug immutability error")
+	}
+}
+
+func TestClusterValidateUpdate_SlugUnchangedIsAllowed(t *testing.T) {
+	oldCluster := slugCluster("user")
+	newCluster := oldCluster.DeepCopy()
+
+	if err := newCluster.ValidateUpdate(t.Context(), oldCluster); err != nil {
+		t.Fatalf("ValidateUpdate() error = %v", err)
+	}
+}
+
+func TestClusterValidateUpdate_AllowsBackfillWhenOldSlugEmpty(t *testing.T) {
+	for _, slug := range []string{
+		"user",
+		"a1b2c3d4",
+		"a1b2c3d4ab",
+	} {
+		t.Run(slug, func(t *testing.T) {
+			oldCluster := slugCluster("")
+			newCluster := slugCluster(slug)
+
+			if err := newCluster.ValidateUpdate(t.Context(), oldCluster); err != nil {
+				t.Fatalf("ValidateUpdate() error = %v", err)
+			}
+		})
+	}
+}
+
+func TestClusterValidateUpdate_RejectsInvalidBackfillSlug(t *testing.T) {
+	for _, slug := range []string{
+		"USER",
+		"a1b2c3d",
+		"a1b2c3d4abcde",
+		"users",
+		"user1",
+		"a1-b2c3d",
+		"a1b2c3d4A",
+	} {
+		t.Run(slug, func(t *testing.T) {
+			oldCluster := slugCluster("")
+			newCluster := slugCluster(slug)
+
+			if err := newCluster.ValidateUpdate(t.Context(), oldCluster); err == nil {
+				t.Fatal("expected slug format validation error")
+			}
+		})
+	}
+}

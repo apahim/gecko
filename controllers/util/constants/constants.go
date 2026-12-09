@@ -46,6 +46,14 @@ const (
 	// Format: "gcp.managed.openshift.io/managed-by"
 	LabelManagedBy = "gcp.managed.openshift.io/managed-by"
 
+	// LabelDNSSlug is the label key carrying a Cluster's allocated DNS slug.
+	// The slug-controller writes it as a reservation during allocation (making
+	// the claim visible to other allocators before spec.slug is committed) and
+	// keeps it afterwards so other clusters with the same slug are easy to find.
+	// Format: "gcp.managed.openshift.io/dns-slug"
+	// Example value: "a1b2c3d4" (8 hex chars, optionally + discriminator chars)
+	LabelDNSSlug = "gcp.managed.openshift.io/dns-slug"
+
 	// AnnotationCreatedBy identifies the authenticated user who created the resource.
 	// Uses the private prefix so it is automatically stripped from the public API
 	// and cannot be set or modified by external clients.
