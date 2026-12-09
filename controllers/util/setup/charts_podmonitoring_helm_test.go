@@ -86,6 +86,7 @@ var podMonitoringCharts = []podMonitoringChart{
 			"app.kubernetes.io/instance: {{ .Release.Name }}",
 		},
 	},
+	{name: "gecko-gar-access"},
 }
 
 // podMonitoring is the strict shape of a controller PodMonitoring. Decoding
@@ -515,4 +516,61 @@ func TestNodePoolUpgradeNetworkPolicySource(t *testing.T) {
 		}
 		assert.False(t, strings.HasPrefix(l, "ingress"), "line %d: ingress outside the gated span: %s", i+1, l)
 	}
+}
+
+// TestPodMonitoringChartCoverage runs without Helm so CI fails when a new gecko
+// chart ships without a PodMonitoring (D-03): the table, the gecko-* chart
+// directories and the Phase 3 controller chart list plus gecko-replication must
+// be the same set of ten, with no duplicate table entries.
+func TestPodMonitoringChartCoverage(t *testing.T) {
+	seen := map[string]bool{}
+	var tableNames []string
+	for _, c := range podMonitoringCharts {
+		require.False(t, seen[c.name], "podMonitoringCharts lists %s twice", c.name)
+		seen[c.name] = true
+		tableNames = append(tableNames, c.name)
+	}
+
+	dirs, err := filepath.Glob(filepath.Join("..", "..", "..", "helm", "charts", "gecko-*"))
+	require.NoError(t, err)
+	var dirNames []string
+	for _, d := range dirs {
+		dirNames = append(dirNames, filepath.Base(d))
+	}
+
+	// gecko-replication is excluded from controllerCharts because its
+	// Deployment is values-gated, so it is added back here.
+	expected := append(append([]string{}, controllerCharts...), "gecko-replication")
+
+	assert.Len(t, tableNames, 10)
+	assert.ElementsMatch(t, dirNames, tableNames, "every gecko-* chart directory needs a PodMonitoring table entry")
+	assert.ElementsMatch(t, expected, tableNames)
+}
+
+// TestPodMonitoringUnique guards the shared gecko-system namespace: with
+// collection on, every chart renders exactly one PodMonitoring, the ten names
+// are distinct, and each equals its own chart's Deployment name.
+func TestPodMonitoringUnique(t *testing.T) {
+	names := map[string]string{}
+	for _, c := range podMonitoringCharts {
+		sets := append(append([]string{}, c.sets...), "podMonitoring.enabled=true")
+		out := renderChart(t, c.name, false, sets...)
+
+		pms := docsOfKind(out, "PodMonitoring")
+		require.Len(t, pms, 1, "%s must render exactly one PodMonitoring", c.name)
+		var pm podMonitoring
+		require.NoError(t, yaml.UnmarshalStrict(pms[0], &pm))
+
+		deps := docsOfKind(out, "Deployment")
+		require.Len(t, deps, 1)
+		var dep appsv1.Deployment
+		require.NoError(t, yaml.UnmarshalStrict(deps[0], &dep))
+		assert.Equal(t, dep.Name, pm.Metadata.Name, "%s PodMonitoring must be named like its Deployment", c.name)
+
+		if other, dup := names[pm.Metadata.Name]; dup {
+			t.Errorf("PodMonitoring name %q is rendered by both %s and %s", pm.Metadata.Name, other, c.name)
+		}
+		names[pm.Metadata.Name] = c.name
+	}
+	assert.Len(t, names, len(podMonitoringCharts))
 }
