@@ -24,6 +24,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	"sigs.k8s.io/yaml"
 )
@@ -49,6 +52,7 @@ var podMonitoringCharts = []podMonitoringChart{
 	{name: "gecko-version-sync"},
 	{name: "gecko-control-plane-upgrade"},
 	{name: "gecko-nodepool-vr-resolution"},
+	{name: "gecko-nodepool-upgrade"},
 }
 
 // podMonitoring is the strict shape of a controller PodMonitoring. Decoding
@@ -293,5 +297,141 @@ func TestPodMonitoringContract(t *testing.T) {
 			require.Len(t, overridden.Spec.Endpoints, 1)
 			assert.Equal(t, "15s", overridden.Spec.Endpoints[0].Interval)
 		})
+	}
+}
+
+// TestNodePoolUpgradeNetworkPolicyMetrics pins D-16 on real Helm output:
+// gecko-nodepool-upgrade is the only controller chart with a NetworkPolicy, on
+// by default with no ingress, so enabling the PodMonitoring must admit exactly
+// the metrics port and nothing else, and the default render must stay closed.
+func TestNodePoolUpgradeNetworkPolicyMetrics(t *testing.T) {
+	const chart = "gecko-nodepool-upgrade"
+
+	decodePolicies := func(t *testing.T, out []byte) []networkingv1.NetworkPolicy {
+		t.Helper()
+		var policies []networkingv1.NetworkPolicy
+		for _, doc := range docsOfKind(out, "NetworkPolicy") {
+			var np networkingv1.NetworkPolicy
+			require.NoError(t, yaml.UnmarshalStrict(doc, &np))
+			policies = append(policies, np)
+		}
+		return policies
+	}
+	wantPolicyTypes := []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress}
+
+	defaultOut := renderChart(t, chart, false)
+	defaultPolicies := decodePolicies(t, defaultOut)
+	require.Len(t, defaultPolicies, 1)
+	defaultEgress := defaultPolicies[0].Spec.Egress
+
+	t.Run("default", func(t *testing.T) {
+		assert.Empty(t, defaultPolicies[0].Spec.Ingress, "default render must keep ingress denied")
+		assert.Equal(t, wantPolicyTypes, defaultPolicies[0].Spec.PolicyTypes)
+		assert.Empty(t, docsOfKind(defaultOut, "PodMonitoring"))
+	})
+
+	t.Run("monitoring-enabled", func(t *testing.T) {
+		out := renderChart(t, chart, false, "podMonitoring.enabled=true")
+		policies := decodePolicies(t, out)
+		require.Len(t, policies, 1)
+		spec := policies[0].Spec
+
+		require.Len(t, spec.Ingress, 1)
+		assert.Empty(t, spec.Ingress[0].From, "the metrics rule must not restrict or name peers")
+		require.Len(t, spec.Ingress[0].Ports, 1)
+		port := spec.Ingress[0].Ports[0]
+		require.NotNil(t, port.Protocol)
+		assert.Equal(t, corev1.ProtocolTCP, *port.Protocol)
+		require.NotNil(t, port.Port)
+		assert.Equal(t, intstr.FromInt32(8080), *port.Port)
+
+		// The admitted port is the Deployment's metrics containerPort, the
+		// scrape target of the PodMonitoring.
+		deps := docsOfKind(out, "Deployment")
+		require.Len(t, deps, 1)
+		var dep appsv1.Deployment
+		require.NoError(t, yaml.UnmarshalStrict(deps[0], &dep))
+		var metricsPorts []int32
+		for _, container := range dep.Spec.Template.Spec.Containers {
+			for _, p := range container.Ports {
+				if p.Name == "metrics" {
+					metricsPorts = append(metricsPorts, p.ContainerPort)
+				}
+			}
+		}
+		assert.Equal(t, []int32{8080}, metricsPorts)
+
+		assert.Equal(t, defaultEgress, spec.Egress, "enabling collection must not change egress")
+		assert.Equal(t, wantPolicyTypes, spec.PolicyTypes)
+		assert.Len(t, docsOfKind(out, "PodMonitoring"), 1)
+	})
+
+	t.Run("policy-disabled", func(t *testing.T) {
+		out := renderChart(t, chart, false, "networkPolicy.enabled=false", "podMonitoring.enabled=true")
+		assert.Empty(t, docsOfKind(out, "NetworkPolicy"))
+		assert.Len(t, docsOfKind(out, "PodMonitoring"), 1)
+	})
+}
+
+// TestNodePoolUpgradeNetworkPolicySource pins the D-16 rule from the template
+// source with no Helm binary. CI never sets HELM_BIN, so this source check is
+// what fails CI if the ingress rule widens, loses its podMonitoring gate or
+// loses the deny-all else branch; TestNodePoolUpgradeNetworkPolicyMetrics proves
+// the same on real Helm output locally.
+func TestNodePoolUpgradeNetworkPolicySource(t *testing.T) {
+	content, err := os.ReadFile(chartTemplatePath("gecko-nodepool-upgrade", "networkpolicy.yaml"))
+	require.NoError(t, err)
+	lines := strings.Split(string(content), "\n")
+	require.NotEmpty(t, lines)
+	assert.Equal(t, "{{- if .Values.networkPolicy.enabled }}", strings.TrimSpace(lines[0]))
+
+	const (
+		gate     = "{{- if .Values.podMonitoring.enabled }}"
+		elseLine = "{{- else }}"
+		endLine  = "{{- end }}"
+	)
+	trimmed := make([]string, len(lines))
+	for i, l := range lines {
+		trimmed[i] = strings.TrimSpace(l)
+	}
+	indexFrom := func(start int, want string) int {
+		for i := start; i < len(trimmed); i++ {
+			if trimmed[i] == want {
+				return i
+			}
+		}
+		return -1
+	}
+	count := 0
+	for _, l := range trimmed {
+		if l == gate {
+			count++
+		}
+	}
+	require.Equal(t, 1, count, "the file must carry the podMonitoring gate line exactly once")
+	gateAt := indexFrom(0, gate)
+	elseAt := indexFrom(gateAt+1, elseLine)
+	require.Greater(t, elseAt, gateAt, "the gate must have an else branch")
+	endAt := indexFrom(elseAt+1, endLine)
+	require.Greater(t, endAt, elseAt, "the else branch must be closed")
+
+	body := func(from, to int) []string {
+		var out []string
+		for _, l := range trimmed[from+1 : to] {
+			if l == "" || strings.HasPrefix(l, "#") {
+				continue
+			}
+			out = append(out, l)
+		}
+		return out
+	}
+	assert.Equal(t, []string{"ingress:", "- ports:", "- protocol: TCP", "port: 8080"}, body(gateAt, elseAt))
+	assert.Equal(t, []string{"ingress: []"}, body(elseAt, endAt))
+
+	for i, l := range trimmed {
+		if i > gateAt && i < endAt {
+			continue
+		}
+		assert.False(t, strings.HasPrefix(l, "ingress"), "line %d: ingress outside the gated span: %s", i+1, l)
 	}
 }
