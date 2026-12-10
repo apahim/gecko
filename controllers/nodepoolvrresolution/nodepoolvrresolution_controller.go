@@ -74,6 +74,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if !privatev1.NodePoolReleaseApproved(&np) {
 		return reconcile.Result{RequeueAfter: 30 * time.Second}, nil
 	}
+	// Initial installs retry the stored target. Upgrade catalog rejection stays
+	// terminal for this generation, matching the coordinator's failure policy.
+	if np.Status.Version != "" && catalog.ResolutionRejected(meta.FindStatusCondition(np.Status.Conditions, "NodePoolVersionResolved"), np.Generation) {
+		return reconcile.Result{}, nil
+	}
 	version := np.Spec.Release.Version
 
 	channelGroup := defaultChannelGroup
@@ -106,7 +111,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		if !errors.As(err, &unavailable) {
 			return reconcile.Result{}, fmt.Errorf("nodepool-vr: catalog lookup for nodepool %s: %w", nodepoolID, err)
 		}
-		return r.waitForRelease(ctx, &np, metav1.ConditionFalse, unavailable.Reason, unavailable.Message)
+		result, err := r.waitForRelease(ctx, &np, metav1.ConditionFalse, unavailable.Reason, unavailable.Message)
+		if np.Status.Version != "" {
+			return reconcile.Result{}, err
+		}
+		return result, err
 	}
 
 	// Write VR result and NodePoolVersionResolved condition to status.

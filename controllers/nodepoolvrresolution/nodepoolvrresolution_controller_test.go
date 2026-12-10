@@ -329,7 +329,7 @@ func TestReconciler_OmittedVersionWaitsForParentResolution(t *testing.T) {
 	require.Equal(t, "5.0.4", np.Spec.Release.Version)
 }
 
-func TestReconciler_PinnedReleaseRecoversAfterCatalogPublication(t *testing.T) {
+func TestReconciler_InitialPinnedReleaseRecoversAfterCatalogPublication(t *testing.T) {
 	for _, tc := range []struct {
 		name, requested string
 	}{
@@ -488,19 +488,31 @@ func TestReconciler_CatalogErrorIsRetryable(t *testing.T) {
 
 func TestReconciler_CatalogUnavailable_SetsCondition(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		release *privatev1.Version
-		reason  string
+		name, observed string
+		release        *privatev1.Version
+		reason         string
 	}{
-		{"missing", nil, "VersionNotFoundInCatalog"},
-		{"wrong channel", catalogVersion("4.15.0", "image", "stable"), "VersionNotInChannelGroup"},
+		{name: "initial missing", reason: "VersionNotFoundInCatalog"},
+		{name: "initial wrong channel", release: catalogVersion("4.15.0", "image", "stable"), reason: "VersionNotInChannelGroup"},
+		{name: "upgrade missing", observed: "4.14.4", reason: "VersionNotFoundInCatalog"},
+		{name: "upgrade wrong channel", observed: "4.14.4", release: catalogVersion("4.15.0", "image", "stable"), reason: "VersionNotInChannelGroup"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			np := makeNP("cluster-1", "np-1", "4.15.0")
+			np.Status.Version = tc.observed
+			if tc.observed != "" {
+				meta.SetStatusCondition(&np.Status.Conditions, metav1.Condition{
+					Type: privatev1.NodePoolUpgradeProgressing, Status: metav1.ConditionTrue, Reason: "UpgradeAccepted",
+				})
+			}
 			r, store := buildReconciler(t, np, makeCluster("cluster-1"), tc.release, nil, nil, nil)
 			result, err := r.Reconcile(context.Background(), npReq("cluster-1", "np-1"))
 			require.NoError(t, err)
-			require.Positive(t, result.RequeueAfter)
+			if tc.observed == "" {
+				require.Positive(t, result.RequeueAfter, "initial installs retry catalog failures")
+			} else {
+				require.Equal(t, reconcile.Result{}, result, "upgrade catalog rejection remains terminal")
+			}
 			updated := store.statusWriter.captured.(*privatev1.NodePool)
 			require.Nil(t, updated.Status.VersionResolution)
 			cond := meta.FindStatusCondition(updated.Status.Conditions, "NodePoolVersionResolved")

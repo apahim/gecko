@@ -137,13 +137,40 @@ func TestCatalogFailureBeforeSubmissionCanBeCanceled(t *testing.T) {
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(release), release))
 	release.Spec.ChannelGroups = []string{"fast"}
 	require.NoError(t, c.Update(t.Context(), release))
-	_, err := vr.Reconcile(t.Context(), poolRequest())
+	result, err := vr.Reconcile(t.Context(), poolRequest())
 	require.NoError(t, err)
+	require.Zero(t, result.RequeueAfter, "upgrade catalog rejection must not schedule resolution retries")
+	// Recovery before the coordinator observes the failure must not erase it.
+	release.Spec.ChannelGroups = []string{"stable"}
+	require.NoError(t, c.Update(t.Context(), release))
+	result, err = vr.Reconcile(t.Context(), poolRequest())
+	require.NoError(t, err)
+	require.Zero(t, result.RequeueAfter)
+	require.True(t, meta.IsStatusConditionFalse(getPool(t, c).Status.Conditions, "NodePoolVersionResolved"))
+	require.Equal(t, "old-image", getPool(t, c).Status.VersionResolution.ReleaseImage)
 	reconcilePool(t, r)
 	failed := getPool(t, c)
 	require.True(t, meta.IsStatusConditionTrue(failed.Status.Conditions, conditionDegraded))
 	require.False(t, privatev1.NodePoolUpgradeActive(failed))
 	require.False(t, privatev1.NodePoolUpgradeSubmissionStarted(failed))
+	require.Equal(t, "VersionResolutionFailed", meta.FindStatusCondition(failed.Status.Conditions, conditionDegraded).Reason)
+	// Catalog recovery must not silently reapprove this failed generation.
+	vr, _, _ = pipelineControllers(t, c)
+	r = NewReconciler(c)
+	r.now = func() time.Time { return testNow }
+	rv := failed.ResourceVersion
+	for range 2 {
+		reconcilePool(t, r)
+		_, err = vr.Reconcile(t.Context(), poolRequest())
+		require.NoError(t, err)
+		updated := getPool(t, c)
+		require.Equal(t, rv, updated.ResourceVersion)
+		require.Equal(t, failed.Generation, updated.Generation)
+		require.Equal(t, "4.22.16", updated.Spec.Release.Version)
+		require.Equal(t, "old-image", updated.Status.VersionResolution.ReleaseImage)
+		require.False(t, privatev1.NodePoolReleaseApproved(updated))
+		require.True(t, meta.IsStatusConditionTrue(updated.Status.Conditions, conditionDegraded))
+	}
 	_, err = install.Reconcile(t.Context(), poolRequest())
 	require.NoError(t, err)
 	require.Equal(t, "old-image", appliedImage(t, tr), "the failed target must never reach transport")
