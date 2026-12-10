@@ -7,7 +7,7 @@ RUN cd marketplace-signup && go mod download
 COPY marketplace-signup/ marketplace-signup/
 RUN cd marketplace-signup && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /opt/app-root/src/marketplace-signup-backend ./cmd/server
 
-FROM registry.access.redhat.com/ubi9/ubi-micro:9.9-1794478307
+FROM registry.access.redhat.com/ubi9/ubi-micro:9.9-1796881716
 
 LABEL name="gecko-marketplace-signup-backend" \
       com.redhat.component="gecko-marketplace-signup-backend" \
