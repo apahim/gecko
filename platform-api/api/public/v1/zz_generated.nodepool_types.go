@@ -104,19 +104,21 @@ type NodePoolSpec struct {
 	Taints []TaintSpec `json:"taints,omitempty"`
 }
 
-// NodePoolReleaseSpec defines the complete OpenShift release to install on a node pool.
+// NodePoolReleaseSpec defines the desired OpenShift release for a node pool.
 type NodePoolReleaseSpec struct {
-	// version is the OpenShift version to install.
-	// Specify a complete semantic version, with an optional prerelease and without
-	// a leading "v" (for example, "4.23.9" or "5.0.0-ec.6").
+	// version is the desired OpenShift release. If omitted or empty during initial
+	// installation, the platform inherits and pins the control plane's exact
+	// resolved version. When specified, use a complete semantic version,
+	// including the patch (for example, "5.0.4" or "5.0.0-ec.6").
+	// Once pinned, the version does not follow subsequent control-plane upgrades.
+	// Upgrades require a complete semantic version. Do not include a leading "v".
 	//
 
-	// +required
-	// +kubebuilder:validation:MinLength=1
+	// +optional
 	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:XValidation:rule=`self.matches('^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$')`,message="version must be a valid semantic version with an optional prerelease and without a leading 'v' (e.g., 4.14.9 or 5.0.0-ec.6)"
-	// +example="4.23.9"
-	Version string `json:"version"`
+	// +kubebuilder:validation:XValidation:rule=`self == '' || self.matches('^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$')`,message="version must be omitted, empty, or a complete semantic version with an optional prerelease and without a leading 'v' (e.g., 4.14.9 or 5.0.0-ec.6)"
+	// +example="5.0.4"
+	Version string `json:"version,omitempty"`
 
 	// channelGroup selects a platform-managed Channel used to choose and resolve
 	// the release (for example, stable, fast, eus, candidate, or nightly).

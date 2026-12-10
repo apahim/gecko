@@ -53,6 +53,54 @@ func TestUpgradeStartTimeOnlyExposedOnNodePool(t *testing.T) {
 	}
 }
 
+func TestNodePoolInitialVersionCreatePublicAPI(t *testing.T) {
+	for _, version := range []string{"", "5.0.4", "5.0.0-ec.6"} {
+		t.Run(version, func(t *testing.T) {
+			privateScheme, publicScheme := runtime.NewScheme(), runtime.NewScheme()
+			if err := privatev1.AddToScheme(privateScheme); err != nil {
+				t.Fatal(err)
+			}
+			if err := publicv1.AddToScheme(publicScheme); err != nil {
+				t.Fatal(err)
+			}
+			gvk := privatev1.GroupVersion.WithKind("NodePool")
+			store := memory.NewMemoryStore("nodepools", privateScheme, gvk)
+			converter := conversion.NewConverter(publicScheme, privateScheme, "")
+			handler := handlers.NewConvertingResourceHandler(store, maintenanceClusterSchemaProcessor(t, publicv1.NodePoolSchemaYAML), converter, gvk, "nodepools", publicScheme, privateScheme, nil, logr.Discard())
+			router := chi.NewRouter()
+			router.Post("/apis/gcp.managed.openshift.io/v1/namespaces/{namespace}/nodepools", handler.Create)
+			pool := publicv1.NodePool{
+				TypeMeta:   metav1.TypeMeta{APIVersion: gvk.GroupVersion().String(), Kind: "NodePool"},
+				ObjectMeta: metav1.ObjectMeta{Name: "workers"},
+				Spec: publicv1.NodePoolSpec{
+					ClusterID: "example", Release: publicv1.NodePoolReleaseSpec{Version: version, ChannelGroup: "stable"},
+					Platform: publicv1.NodePoolPlatformSpec{Type: "GCP", GCP: &publicv1.GCPNodePoolPlatform{MachineType: "n2-standard-4", Zone: "us-central1-a", Subnet: "workers"}},
+				},
+			}
+			data, err := json.Marshal(pool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/apis/gcp.managed.openshift.io/v1/namespaces/customer/nodepools", bytes.NewReader(data))
+			req.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, req)
+			if response.Code != http.StatusCreated {
+				t.Fatalf("create: status=%d body=%s", response.Code, response.Body.String())
+			}
+			obj, err := store.Get(t.Context(), "customer", "workers")
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored := obj.(*privatev1.NodePool)
+			wantApproved := version != ""
+			if stored.Spec.Release.Version != version || stored.Status.VersionResolution != nil || privatev1.NodePoolReleaseApproved(stored) != wantApproved {
+				t.Fatal("creation must preserve the request and hold unresolved versions for server-side normalization")
+			}
+		})
+	}
+}
+
 func TestNodePoolUpgradePublicAPI(t *testing.T) {
 	privateScheme, publicScheme := runtime.NewScheme(), runtime.NewScheme()
 	if err := privatev1.AddToScheme(privateScheme); err != nil {

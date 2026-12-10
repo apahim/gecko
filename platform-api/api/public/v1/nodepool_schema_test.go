@@ -36,6 +36,11 @@ func TestNodePoolSchemaReleaseVersion(t *testing.T) {
 		{version: "4.23.9", valid: true},
 		{version: "5.0.0-ec.6", valid: true},
 		{version: "4.23"},
+		{version: "5.0"},
+		{version: "", valid: true},
+		{version: "04.23"},
+		{version: "4.023"},
+		{version: "4.23-rc.1"},
 		{version: "4"},
 		{version: "v4.23.9"},
 		{version: "4.23.9-01"},
@@ -59,6 +64,15 @@ func TestNodePoolSchemaReleaseVersion(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestNodePoolSchemaOmittedVersion(t *testing.T) {
+	processor := newSchemaProcessor(t, NodePoolSchemaYAML)
+	object := nodePoolAsMap(t, "stable")
+	delete(object["spec"].(map[string]any)["release"].(map[string]any), "version")
+	if errs := processor.Process(t.Context(), object, nil); len(errs) > 0 {
+		t.Fatalf("omitted version must allow inheritance from the Cluster: %v", errs)
 	}
 }
 

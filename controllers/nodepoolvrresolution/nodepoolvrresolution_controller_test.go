@@ -58,6 +58,7 @@ type storeClient struct {
 	cluster      *privatev1.Cluster
 	version      *privatev1.Version
 	versionErr   error
+	updateErr    error
 	npGetErr     error
 	clsGetErr    error
 	statusWriter *statusWriter
@@ -108,7 +109,13 @@ func (m *storeClient) Create(_ context.Context, _ client.Object, _ ...client.Cre
 func (m *storeClient) Delete(_ context.Context, _ client.Object, _ ...client.DeleteOption) error {
 	return nil
 }
-func (m *storeClient) Update(_ context.Context, _ client.Object, _ ...client.UpdateOption) error {
+func (m *storeClient) Update(_ context.Context, obj client.Object, _ ...client.UpdateOption) error {
+	if m.updateErr != nil {
+		return m.updateErr
+	}
+	if np, ok := obj.(*privatev1.NodePool); ok {
+		np.DeepCopyInto(m.nodepool)
+	}
 	return nil
 }
 func (m *storeClient) Patch(_ context.Context, _ client.Object, _ client.Patch, _ ...client.PatchOption) error {
@@ -243,12 +250,148 @@ func TestReconciler_VersionNotSet_SetsConditionAndReturns(t *testing.T) {
 	result, err := r.Reconcile(context.Background(), npReq("cluster-1", "np-1"))
 
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, result)
+	assert.Positive(t, result.RequeueAfter)
 	assert.True(t, store.statusWriter.called)
 
 	updated := store.statusWriter.captured.(*privatev1.NodePool)
 	require.Len(t, updated.Status.Conditions, 1)
-	assert.Equal(t, "ReleaseVersionNotSet", updated.Status.Conditions[0].Reason)
+	assert.Equal(t, "WaitingForControlPlaneVersion", updated.Status.Conditions[0].Reason)
+}
+
+func TestReconciler_OmittedVersionInheritsAndPinsControlPlane(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, observed, want string
+	}{
+		{name: "initial exact target", target: "5.0.4", want: "5.0.4"},
+		{name: "observed version during upgrade", target: "5.0.5", observed: "5.0.3", want: "5.0.3"},
+		{name: "observed version with unresolved target", target: "5.0", observed: "5.0.3", want: "5.0.3"},
+		{name: "exact prerelease target", target: "5.0.0-ec.9", want: "5.0.0-ec.9"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			np := makeNP("cluster-1", "np-1", "")
+			np.Spec.Release.ChannelGroup = "candidate"
+			cluster := makeCluster("cluster-1")
+			cluster.Namespace, cluster.Spec.Release.Version = np.Namespace, tc.target
+			if tc.observed != "" {
+				cluster.Status.HostedClusterResult = &privatev1.HostedClusterResult{Version: tc.observed}
+			}
+			apiClient := fake.NewClientBuilder().WithScheme(setup.NewScheme()).WithStatusSubresource(np).
+				WithObjects(np, cluster, catalogVersion(tc.want, "inherited-image", "candidate"), catalogVersion("5.0.10", "newest-image", "candidate")).Build()
+			r := NewReconciler(newTestLogger(t), apiClient)
+			_, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+			require.NoError(t, err)
+			require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
+			require.Equal(t, tc.want, np.Spec.Release.Version)
+			require.Nil(t, np.Status.VersionResolution)
+			cluster.Spec.Release.Version = "5.0.10"
+			cluster.Status.HostedClusterResult = nil
+			require.NoError(t, apiClient.Update(t.Context(), cluster))
+			for range 2 {
+				_, err = r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+				require.NoError(t, err)
+			}
+			require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
+			require.Equal(t, tc.want, np.Spec.Release.Version)
+			require.Equal(t, "inherited-image", np.Status.VersionResolution.ReleaseImage)
+		})
+	}
+}
+
+func TestReconciler_OmittedVersionWaitsForParentResolution(t *testing.T) {
+	np := makeNP("cluster-1", "np-1", "")
+	cluster := makeCluster("cluster-1")
+	cluster.Namespace, cluster.Spec.Release.Version = np.Namespace, "5.0"
+	apiClient := fake.NewClientBuilder().WithScheme(setup.NewScheme()).WithStatusSubresource(np).
+		WithObjects(np, cluster).Build()
+	r := NewReconciler(newTestLogger(t), apiClient)
+	var resourceVersion string
+	for range 2 {
+		result, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+		require.NoError(t, err)
+		require.Positive(t, result.RequeueAfter)
+		require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
+		require.Empty(t, np.Spec.Release.Version)
+		require.Nil(t, np.Status.VersionResolution)
+		require.False(t, privatev1.NodePoolReleaseApproved(np))
+		condition := meta.FindStatusCondition(np.Status.Conditions, "NodePoolVersionResolved")
+		require.NotNil(t, condition)
+		require.Equal(t, "WaitingForControlPlaneVersion", condition.Reason)
+		if resourceVersion != "" {
+			require.Equal(t, resourceVersion, np.ResourceVersion, "waiting must not churn status")
+		}
+		resourceVersion = np.ResourceVersion
+	}
+	cluster.Spec.Release.Version = "5.0.4"
+	require.NoError(t, apiClient.Update(t.Context(), cluster))
+	_, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+	require.NoError(t, err)
+	require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
+	require.Equal(t, "5.0.4", np.Spec.Release.Version)
+}
+
+func TestReconciler_InitialPinnedReleaseRecoversAfterCatalogPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name, requested string
+	}{
+		{name: "inherited"},
+		{name: "explicit", requested: "5.0.4"},
+	} {
+		for _, missing := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/missing=%t", tc.name, missing), func(t *testing.T) {
+				np := makeNP("cluster-1", "np-1", tc.requested)
+				np.Generation = 1
+				np.Spec.Release.ChannelGroup = "stable"
+				cluster := makeCluster("cluster-1")
+				cluster.Namespace, cluster.Spec.Release.Version = np.Namespace, "5.0.4"
+				release := catalogVersion("5.0.4", "inherited-image", "candidate")
+				objects := []client.Object{np, cluster}
+				if !missing {
+					objects = append(objects, release)
+				}
+				apiClient := fake.NewClientBuilder().WithScheme(setup.NewScheme()).WithStatusSubresource(np).
+					WithObjects(objects...).Build()
+				r := NewReconciler(newTestLogger(t), apiClient)
+				_, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+				require.NoError(t, err)
+				require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
+				require.Equal(t, "5.0.4", np.Spec.Release.Version)
+				generation := np.Generation
+				var resourceVersion string
+				for range 2 {
+					// Reconstruct the reconciler to exercise recovery across restarts.
+					r = NewReconciler(newTestLogger(t), apiClient)
+					result, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+					require.NoError(t, err)
+					require.Positive(t, result.RequeueAfter)
+					require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
+					require.Equal(t, "5.0.4", np.Spec.Release.Version)
+					require.Nil(t, np.Status.VersionResolution)
+					require.True(t, meta.IsStatusConditionFalse(np.Status.Conditions, "NodePoolVersionResolved"))
+					if resourceVersion != "" {
+						require.Equal(t, resourceVersion, np.ResourceVersion, "catalog retries must not churn status")
+					}
+					resourceVersion = np.ResourceVersion
+				}
+				// Advancing the parent must not replace the inherited target.
+				cluster.Spec.Release.Version = "5.0.5"
+				require.NoError(t, apiClient.Update(t.Context(), cluster))
+				require.NoError(t, apiClient.Create(t.Context(), catalogVersion("5.0.5", "newer-image", "stable")))
+				release.Spec.ChannelGroups = []string{"stable"}
+				if missing {
+					require.NoError(t, apiClient.Create(t.Context(), release))
+				} else {
+					require.NoError(t, apiClient.Update(t.Context(), release))
+				}
+				_, err = r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+				require.NoError(t, err)
+				require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
+				require.Equal(t, generation, np.Generation, "catalog recovery must not require a spec change")
+				require.Equal(t, "5.0.4", np.Spec.Release.Version)
+				require.Equal(t, "inherited-image", np.Status.VersionResolution.ReleaseImage)
+				require.True(t, meta.IsStatusConditionTrue(np.Status.Conditions, "NodePoolVersionResolved"))
+			})
+		}
+	}
 }
 
 func TestReconciler_VersionNotSet_StatusUpdateError(t *testing.T) {
@@ -266,6 +409,10 @@ func TestReconciler_VersionNotSet_StatusUpdateError(t *testing.T) {
 func TestReconciler_AlreadyResolved_SkipsWithoutCatalog(t *testing.T) {
 	np := makeNP("cluster-1", "np-1", "4.15.0")
 	np.Status.VersionResolution = &privatev1.VersionResolutionResult{ReleaseVersion: "4.15.0", ChannelGroup: "candidate"}
+	meta.SetStatusCondition(&np.Status.Conditions, metav1.Condition{
+		Type: "NodePoolVersionResolved", Status: metav1.ConditionTrue, Reason: "VersionResolved",
+		Message: "Version 4.15.0 resolved to image ", ObservedGeneration: np.Generation,
+	})
 
 	r, store := buildReconciler(t, np, makeCluster("cluster-1"), nil, nil, nil, nil)
 	result, err := r.Reconcile(context.Background(), npReq("cluster-1", "np-1"))
@@ -273,6 +420,30 @@ func TestReconciler_AlreadyResolved_SkipsWithoutCatalog(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, reconcile.Result{}, result)
 	assert.False(t, store.statusWriter.called, "status must not be updated when already resolved")
+}
+
+func TestReconciler_InheritedWaitingConditionRecoversWithCachedResolution(t *testing.T) {
+	np := makeNP("cluster-1", "np-1", "")
+	np.Status.VersionResolution = &privatev1.VersionResolutionResult{
+		ReleaseVersion: "5.0.4", ChannelGroup: "candidate", ReleaseImage: "original",
+	}
+	cluster := makeCluster("cluster-1")
+	cluster.Namespace, cluster.Spec.Release.Version = np.Namespace, "5.0"
+	apiClient := fake.NewClientBuilder().WithScheme(setup.NewScheme()).WithStatusSubresource(np).
+		WithObjects(np, cluster, catalogVersion("5.0.4", "changed", "candidate")).Build()
+	r := NewReconciler(newTestLogger(t), apiClient)
+	_, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+	require.NoError(t, err)
+	cluster.Spec.Release.Version = "5.0.4"
+	require.NoError(t, apiClient.Update(t.Context(), cluster))
+	for range 2 {
+		_, err = r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+		require.NoError(t, err)
+	}
+	require.NoError(t, apiClient.Get(t.Context(), client.ObjectKeyFromObject(np), np))
+	require.Equal(t, "5.0.4", np.Spec.Release.Version)
+	require.Equal(t, "original", np.Status.VersionResolution.ReleaseImage)
+	require.True(t, meta.IsStatusConditionTrue(np.Status.Conditions, "NodePoolVersionResolved"))
 }
 
 // ─── channel construction ─────────────────────────────────────────────────────
@@ -305,7 +476,7 @@ func TestReconciler_CatalogErrorIsRetryable(t *testing.T) {
 	store.versionErr = errors.New("cache not synced")
 	_, err := r.Reconcile(context.Background(), npReq("cluster-1", "np-1"))
 	require.ErrorIs(t, err, store.versionErr)
-	require.False(t, store.statusWriter.called, "infrastructure failures must not set a terminal False condition")
+	require.False(t, store.statusWriter.called, "infrastructure failures must not be recorded as catalog rejections")
 
 	store.versionErr = nil
 	store.version = catalogVersion("4.15.0", "recovered-image", "candidate")
@@ -317,19 +488,31 @@ func TestReconciler_CatalogErrorIsRetryable(t *testing.T) {
 
 func TestReconciler_CatalogUnavailable_SetsCondition(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		release *privatev1.Version
-		reason  string
+		name, observed string
+		release        *privatev1.Version
+		reason         string
 	}{
-		{"missing", nil, "VersionNotFoundInCatalog"},
-		{"wrong channel", catalogVersion("4.15.0", "image", "stable"), "VersionNotInChannelGroup"},
+		{name: "initial missing", reason: "VersionNotFoundInCatalog"},
+		{name: "initial wrong channel", release: catalogVersion("4.15.0", "image", "stable"), reason: "VersionNotInChannelGroup"},
+		{name: "upgrade missing", observed: "4.14.4", reason: "VersionNotFoundInCatalog"},
+		{name: "upgrade wrong channel", observed: "4.14.4", release: catalogVersion("4.15.0", "image", "stable"), reason: "VersionNotInChannelGroup"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			np := makeNP("cluster-1", "np-1", "4.15.0")
+			np.Status.Version = tc.observed
+			if tc.observed != "" {
+				meta.SetStatusCondition(&np.Status.Conditions, metav1.Condition{
+					Type: privatev1.NodePoolUpgradeProgressing, Status: metav1.ConditionTrue, Reason: "UpgradeAccepted",
+				})
+			}
 			r, store := buildReconciler(t, np, makeCluster("cluster-1"), tc.release, nil, nil, nil)
 			result, err := r.Reconcile(context.Background(), npReq("cluster-1", "np-1"))
 			require.NoError(t, err)
-			require.Equal(t, reconcile.Result{}, result)
+			if tc.observed == "" {
+				require.Positive(t, result.RequeueAfter, "initial installs retry catalog failures")
+			} else {
+				require.Equal(t, reconcile.Result{}, result, "upgrade catalog rejection remains terminal")
+			}
 			updated := store.statusWriter.captured.(*privatev1.NodePool)
 			require.Nil(t, updated.Status.VersionResolution)
 			cond := meta.FindStatusCondition(updated.Status.Conditions, "NodePoolVersionResolved")
@@ -381,6 +564,32 @@ func TestReconciler_ResolvesVersion_StatusUpdateError(t *testing.T) {
 	require.ErrorContains(t, err, "update nodepool status")
 }
 
+func TestReconciler_InheritanceTransientErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		updateErr  error
+	}{
+		{name: "pin update", updateErr: errors.New("storage unavailable"), want: "pin nodepool release"},
+		{name: "pin conflict", updateErr: conflictErr()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			np := makeNP("cluster-1", "np-1", "")
+			cluster := makeCluster("cluster-1")
+			cluster.Spec.Release.Version = "5.0.4"
+			r, store := buildReconciler(t, np, cluster, nil, nil, nil, nil)
+			store.updateErr = tc.updateErr
+			result, err := r.Reconcile(t.Context(), npReq(np.Namespace, np.Name))
+			if tc.want != "" {
+				require.ErrorContains(t, err, tc.want)
+			} else {
+				require.NoError(t, err)
+				require.Positive(t, result.RequeueAfter)
+			}
+			require.Empty(t, store.nodepool.Spec.Release.Version)
+		})
+	}
+}
+
 func TestReconciler_CatalogChangesPreservePinnedImage(t *testing.T) {
 	ctx := context.Background()
 	np := makeNP("cluster-1", "np-1", "4.15.0")
@@ -404,62 +613,6 @@ func TestReconciler_CatalogChangesPreservePinnedImage(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(np), np))
 	require.Equal(t, "original", np.Status.VersionResolution.ReleaseImage)
-}
-
-func TestReconciler_CatalogRejectionRequiresResubmission(t *testing.T) {
-	for _, missing := range []bool{true, false} {
-		t.Run(fmt.Sprintf("missing=%t", missing), func(t *testing.T) {
-			ctx := context.Background()
-			np := makeNP("cluster-1", "np-1", "5.0.0-ec.6")
-			np.Generation = 1
-			np.Spec.Release.ChannelGroup = "dev-preview"
-			cluster := makeCluster("cluster-1")
-			cluster.Namespace = np.Namespace
-			// A resolved parent must not act as a fallback for a missing release.
-			cluster.Status.VersionResolution = &privatev1.VersionResolutionResult{ReleaseVersion: "5.0.0-ec.6", ReleaseImage: "parent-image"}
-			release := catalogVersion("5.0.0-ec.6", "ci-image", "stable")
-			objects := []client.Object{np, cluster}
-			if !missing {
-				objects = append(objects, release)
-			}
-			apiClient := fake.NewClientBuilder().WithScheme(setup.NewScheme()).WithStatusSubresource(np).WithObjects(objects...).Build()
-			r := NewReconciler(newTestLogger(t), apiClient)
-			result, err := r.Reconcile(ctx, npReq(np.Namespace, np.Name))
-			require.NoError(t, err)
-			require.Equal(t, reconcile.Result{}, result, "catalog rejection must not schedule a retry")
-			require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(np), np))
-			require.Nil(t, np.Status.VersionResolution)
-			rejected := *meta.FindStatusCondition(np.Status.Conditions, "NodePoolVersionResolved")
-			require.Equal(t, metav1.ConditionFalse, rejected.Status)
-			require.Equal(t, int64(1), rejected.ObservedGeneration)
-
-			release.Spec.ChannelGroups = []string{"dev-preview"}
-			if missing {
-				require.NoError(t, apiClient.Create(ctx, release))
-			} else {
-				require.NoError(t, apiClient.Update(ctx, release))
-			}
-			r = NewReconciler(newTestLogger(t), apiClient)
-			result, err = r.Reconcile(ctx, npReq(np.Namespace, np.Name))
-			require.NoError(t, err)
-			require.Equal(t, reconcile.Result{}, result)
-			require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(np), np))
-			require.Nil(t, np.Status.VersionResolution, "publishing the release must not revive a rejected request")
-			require.Equal(t, rejected, *meta.FindStatusCondition(np.Status.Conditions, "NodePoolVersionResolved"))
-
-			np.Spec.Release.ChannelGroup = "nightly"
-			np.Generation++
-			require.NoError(t, apiClient.Update(ctx, np))
-			release.Spec.ChannelGroups = append(release.Spec.ChannelGroups, "nightly")
-			require.NoError(t, apiClient.Update(ctx, release))
-			result, err = r.Reconcile(ctx, npReq(np.Namespace, np.Name))
-			require.NoError(t, err)
-			require.Equal(t, requeueStable, result.RequeueAfter)
-			require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(np), np))
-			require.Equal(t, "ci-image", np.Status.VersionResolution.ReleaseImage)
-			require.True(t, meta.IsStatusConditionTrue(np.Status.Conditions, "NodePoolVersionResolved"))
-		})
-	}
 }
 
 // ─── buildChannel ─────────────────────────────────────────────────────────────

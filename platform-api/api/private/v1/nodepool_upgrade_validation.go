@@ -79,10 +79,12 @@ const (
 
 // NodePoolReleaseApproved permits initial installation and maintenance of the
 // observed release. Before the first observed version, the configured installation
-// release keeps reconciling; admission prevents switching it after submission.
+// release keeps reconciling once an inherited version is pinned; admission
+// prevents switching it after submission.
 // Subsequent releases require persisted coordinator approval.
 func NodePoolReleaseApproved(pool *NodePool) bool {
-	return pool.Status.Version == "" || pool.Spec.Release.Version == pool.Status.Version || NodePoolUpgradeActive(pool)
+	return pool.Spec.Release.Version != "" &&
+		(pool.Status.Version == "" || pool.Spec.Release.Version == pool.Status.Version || NodePoolUpgradeActive(pool))
 }
 
 // NodePoolUpgradeActive is also the admission lock on release settings. It must

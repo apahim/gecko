@@ -155,8 +155,8 @@ properties:
         - type
         type: object
       release:
-        description: NodePoolReleaseSpec defines the complete OpenShift release to
-          install on a node pool.
+        description: NodePoolReleaseSpec defines the desired OpenShift release for
+          a node pool.
         properties:
           channelGroup:
             maxLength: 63
@@ -168,15 +168,14 @@ properties:
             type: string
           version:
             maxLength: 63
-            minLength: 1
             type: string
             x-kubernetes-validations:
-            - message: version must be a valid semantic version with an optional prerelease
-                and without a leading 'v' (e.g., 4.14.9 or 5.0.0-ec.6)
-              rule: self.matches('^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$')
+            - message: version must be omitted, empty, or a complete semantic version
+                with an optional prerelease and without a leading 'v' (e.g., 4.14.9
+                or 5.0.0-ec.6)
+              rule: self == '' || self.matches('^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$')
         required:
         - channelGroup
-        - version
         type: object
       taints:
         items:

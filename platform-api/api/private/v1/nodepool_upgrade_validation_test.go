@@ -55,6 +55,8 @@ func TestNodePoolUpgradeUpdateRules(t *testing.T) {
 		{name: "scheduled release upgrade", changeNew: func(p *NodePool) { p.Spec.Release.Version = "4.22.16"; p.Spec.Release.UpgradeStartTime = &now }},
 		{name: "pending cancellation", changeOld: func(p *NodePool) { p.Spec.Release.Version = "4.22.16"; p.Spec.Release.UpgradeStartTime = &now }, changeNew: func(p *NodePool) { p.Spec.Release.Version = "4.22.14"; p.Spec.Release.UpgradeStartTime = nil }},
 		{name: "invalid target", changeNew: func(p *NodePool) { p.Spec.Release.Version = "invalid" }, want: "semantic version"},
+		{name: "upgrade still requires an exact release", changeNew: func(p *NodePool) { p.Spec.Release.Version = "4.23" }, want: "semantic version"},
+		{name: "installed pool cannot clear its version", changeNew: func(p *NodePool) { p.Spec.Release.Version = "" }, want: "semantic version"},
 		{name: "invalid timestamp", changeNew: func(p *NodePool) {
 			p.Spec.Release.Version = "4.22.16"
 			p.Spec.Release.UpgradeStartTime = &metav1.Time{}
@@ -112,6 +114,29 @@ func TestNodePoolInitialInstallationUnchanged(t *testing.T) {
 	pool.Spec.Release.UpgradeStartTime = ptr.To(metav1.Now())
 	if err := pool.ValidateCreate(t.Context()); err == nil {
 		t.Fatal("scheduling requires an installed pool")
+	}
+}
+
+func TestNodePoolInheritedVersionWaitsForPinning(t *testing.T) {
+	pool := upgradeValidationPool()
+	pool.Status = NodePoolStatus{}
+	pool.Spec.Release.Version = ""
+	if err := pool.ValidateCreate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if NodePoolReleaseApproved(pool) {
+		t.Fatal("an omitted version must not be dispatched before inheritance")
+	}
+	pool.Status.Conditions = []metav1.Condition{
+		{Type: "NodePoolResourcesApplied", Status: metav1.ConditionUnknown, Reason: "WaitingForVersionResolution"},
+	}
+	normalized := pool.DeepCopy()
+	normalized.Spec.Release.Version = "4.22.14"
+	if err := normalized.ValidateUpdate(t.Context(), pool); err != nil {
+		t.Fatalf("initial normalization must be allowed while waiting for resolution: %v", err)
+	}
+	if !NodePoolReleaseApproved(normalized) {
+		t.Fatal("a concrete initial release needs no upgrade approval")
 	}
 }
 

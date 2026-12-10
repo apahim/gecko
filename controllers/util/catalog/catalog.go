@@ -20,8 +20,7 @@ const (
 )
 
 // ResolutionRejected reports a catalog rejection for the current spec generation.
-// Consumers choose whether it is terminal: customer-selected releases require a
-// new spec attempt, while an automatic target can wait for catalog recovery.
+// Consumers choose whether to stop or retry after catalog recovery.
 func ResolutionRejected(condition *metav1.Condition, generation int64) bool {
 	return condition != nil && condition.Status == metav1.ConditionFalse &&
 		condition.ObservedGeneration == generation &&
