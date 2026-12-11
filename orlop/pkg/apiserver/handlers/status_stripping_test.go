@@ -607,19 +607,23 @@ func TestStatusStripping_Create_CaseVariants(t *testing.T) {
 	testCases := []struct {
 		name      string
 		statusKey string
+		objName   string
 	}{
-		{"uppercase Status", "Status"},
-		{"all caps STATUS", "STATUS"},
-		{"mixed StAtUs", "StAtUs"},
+		{"uppercase Status", "Status", "test-case-upper-status"},
+		{"all caps STATUS", "STATUS", "test-case-all-caps-status"},
+		{"mixed StAtUs", "StAtUs", "test-case-mixed-status"},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.statusKey, func(t *testing.T) {
+			// Object names must be a lowercase RFC 1123 subdomain; the
+			// case-variant under test is the status key, not the name.
+			objName := tc.objName
 			bodyJSON := mustMarshalJSON(t, map[string]interface{}{
 				"apiVersion": objectGVK.GroupVersion().String(),
 				"kind":       objectGVK.Kind,
 				"metadata": map[string]interface{}{
-					"name":      "test-case-" + tc.statusKey,
+					"name":      objName,
 					"namespace": "default",
 				},
 				"spec": map[string]interface{}{
@@ -646,7 +650,7 @@ func TestStatusStripping_Create_CaseVariants(t *testing.T) {
 			}
 
 			// Verify case-variant status was stripped
-			stored, err := store.Get(ctx, "default", "test-case-"+tc.statusKey)
+			stored, err := store.Get(ctx, "default", tc.objName)
 			if err != nil {
 				t.Fatalf("failed to get stored object: %v", err)
 			}

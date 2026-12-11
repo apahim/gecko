@@ -631,6 +631,13 @@ func (h *ResourceHandler) ApplyPatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	accessor.SetNamespace(namespace)
+
+	// Apply must enforce the same generic metadata rules as Create/Update.
+	if err := validateMetadata(accessor); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid metadata: %v", err))
+		return
+	}
+
 	if !authorizeRequestObject(w, r, result) {
 		return
 	}

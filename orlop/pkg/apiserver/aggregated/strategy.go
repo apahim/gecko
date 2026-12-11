@@ -15,6 +15,7 @@ import (
 	"github.com/openshift-online/gecko/orlop/pkg/apiserver/types"
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	runtimeschema "k8s.io/apimachinery/pkg/runtime/schema"
@@ -115,6 +116,11 @@ func (s *ResourceStrategy) Validate(ctx context.Context, obj runtime.Object) fie
 	}
 
 	allErrs = append(allErrs, validateOwnerReferences(obj)...)
+
+	// Enforce the generic Kubernetes name rule (lowercase RFC 1123
+	// subdomain) so objects accepted here can never fail when applied to a
+	// real Kubernetes cluster.
+	allErrs = append(allErrs, validateObjectName(obj)...)
 
 	if validator, ok := obj.(types.CustomValidator); ok {
 		if err := validator.ValidateCreate(ctx); err != nil {
@@ -230,6 +236,10 @@ func (s *ResourceStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.
 
 	allErrs = append(allErrs, validateOwnerReferences(obj)...)
 
+	// Keep the name rule symmetric across create and update, mirroring
+	// upstream ValidateObjectMeta.
+	allErrs = append(allErrs, validateObjectName(obj)...)
+
 	if validator, ok := obj.(types.CustomValidator); ok {
 		oldTyped, err := conversion.TypedOldObject(s.scheme, s.gvk, old)
 		if err != nil {
@@ -270,6 +280,18 @@ func toMap(obj runtime.Object) (map[string]interface{}, error) {
 	var m map[string]interface{}
 	err = kjson.Unmarshal(data, &m)
 	return m, err
+}
+
+// validateObjectName applies the generic Kubernetes name rule shared with
+// the standalone router surface: metadata.name and generateName must be a
+// lowercase RFC 1123 subdomain. Objects that fail here could never be
+// applied to a real Kubernetes cluster.
+func validateObjectName(obj runtime.Object) field.ErrorList {
+	accessor, err := meta.Accessor(obj)
+	if err != nil {
+		return field.ErrorList{field.InternalError(field.NewPath("metadata"), err)}
+	}
+	return types.ValidateObjectName(accessor)
 }
 
 // validateOwnerReferences validates that owner references have required fields

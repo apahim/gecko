@@ -3,6 +3,7 @@ package aggregated
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -18,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/endpoints/request"
 
@@ -458,6 +460,62 @@ func TestValidateUpdate_CallsCustomValidator(t *testing.T) {
 	}
 	if errs[0].Detail != "update validation failed" {
 		t.Errorf("expected error detail %q, got %q", "update validation failed", errs[0].Detail)
+	}
+}
+
+// The strategy must apply the generic Kubernetes name rule that upstream
+// apiservers enforce via ValidateObjectMeta, so objects accepted here can
+// never fail when applied to a real Kubernetes cluster.
+func TestValidate_RejectsAndAcceptsNames(t *testing.T) {
+	strategy := newTestStrategy(t, true)
+	ctx := context.Background()
+
+	objectNamed := func(name, generateName string) *testv1.Object {
+		return &testv1.Object{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:         name,
+				GenerateName: generateName,
+				Namespace:    "default",
+			},
+		}
+	}
+
+	tests := []struct {
+		name      string
+		obj       *testv1.Object
+		update    bool
+		wantError string
+	}{
+		{name: "valid lowercase name", obj: objectNamed("bm1211-npb", "")},
+		{name: "valid name on update", obj: objectNamed("bm1211-npb", ""), update: true},
+		{name: "uppercase name rejected on create", obj: objectNamed("bm1211-npB", ""), wantError: `metadata.name: Invalid value: "bm1211-npB"`},
+		{name: "uppercase name rejected on update", obj: objectNamed("bm1211-npB", ""), update: true, wantError: `metadata.name: Invalid value: "bm1211-npB"`},
+		{name: "generateName flow still allowed", obj: objectNamed("", "np-gen-")},
+		{name: "invalid generateName prefix rejected", obj: objectNamed("", "Prefix-"), wantError: `metadata.generateName: Invalid value: "Prefix-"`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var errs field.ErrorList
+			if tt.update {
+				errs = strategy.ValidateUpdate(ctx, tt.obj, objectNamed("bm1211-npb", ""))
+			} else {
+				errs = strategy.Validate(ctx, tt.obj)
+			}
+
+			if tt.wantError == "" {
+				if len(errs) != 0 {
+					t.Fatalf("expected no errors, got %v", errs)
+				}
+				return
+			}
+			if len(errs) != 1 {
+				t.Fatalf("expected 1 error, got %d: %v", len(errs), errs)
+			}
+			if !strings.Contains(errs[0].Error(), tt.wantError) {
+				t.Errorf("expected error containing %q, got: %v", tt.wantError, errs[0])
+			}
+		})
 	}
 }
 
